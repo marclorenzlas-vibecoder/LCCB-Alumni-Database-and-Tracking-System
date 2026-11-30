@@ -76,6 +76,8 @@ model alumni {
   current_position            String?
   company                     String?
   location                    String?
+  location_lat                Float?
+  location_lng                Float?
   profile_image               String?
   skills                      String?
   bio                         String?
@@ -93,6 +95,7 @@ model alumni {
   is_location_public          Boolean            @default(false)
   is_social_links_public      Boolean            @default(false)
   is_skills_public            Boolean            @default(false)
+  is_achievements_public      Boolean            @default(false)
   is_verified                 Boolean?           @default(false)
   status                      String?            @default("LIVING")
   created_at                  DateTime?          @default(now())

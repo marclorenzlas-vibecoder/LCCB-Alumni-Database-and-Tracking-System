@@ -58,7 +58,8 @@ const PRIVACY_FIELD_MAP = [
   { bodyKeys: ['isCompanyPublic', 'is_company_public'], dbKey: 'is_company_public' },
   { bodyKeys: ['isLocationPublic', 'is_location_public'], dbKey: 'is_location_public' },
   { bodyKeys: ['isSocialLinksPublic', 'is_social_links_public'], dbKey: 'is_social_links_public' },
-  { bodyKeys: ['isSkillsPublic', 'is_skills_public'], dbKey: 'is_skills_public' }
+  { bodyKeys: ['isSkillsPublic', 'is_skills_public'], dbKey: 'is_skills_public' },
+  { bodyKeys: ['isAchievementsPublic', 'is_achievements_public'], dbKey: 'is_achievements_public' }
 ];
 
 const parseBooleanFlag = (value) => {
@@ -112,7 +113,8 @@ const PRIVACY_DEFAULTS = {
   is_employment_public: false,
   is_location_public: false,
   is_social_links_public: false,
-  is_skills_public: false
+  is_skills_public: false,
+  is_achievements_public: false
 };
 
 const readPrivacyFlag = (alumni = {}, key) => {
@@ -148,8 +150,57 @@ const alumniPrivacyPayload = (alumni = {}) => ({
   isSocialLinksPublic: readPrivacyFlag(alumni, 'is_social_links_public'),
   is_social_links_public: readPrivacyFlag(alumni, 'is_social_links_public'),
   isSkillsPublic: readPrivacyFlag(alumni, 'is_skills_public'),
-  is_skills_public: readPrivacyFlag(alumni, 'is_skills_public')
+  is_skills_public: readPrivacyFlag(alumni, 'is_skills_public'),
+  isAchievementsPublic: readPrivacyFlag(alumni, 'is_achievements_public'),
+  is_achievements_public: readPrivacyFlag(alumni, 'is_achievements_public')
 });
+
+let locationCoordsColumnsEnsured = false;
+const ensureAlumniLocationCoordsColumns = async () => {
+  if (locationCoordsColumnsEnsured) return;
+  try {
+    await prisma.$executeRawUnsafe('ALTER TABLE "alumni" ADD COLUMN IF NOT EXISTS "location_lat" DOUBLE PRECISION');
+    await prisma.$executeRawUnsafe('ALTER TABLE "alumni" ADD COLUMN IF NOT EXISTS "location_lng" DOUBLE PRECISION');
+    locationCoordsColumnsEnsured = true;
+  } catch (err) {
+    console.warn('Could not ensure alumni location_lat/location_lng columns:', err.message);
+  }
+};
+
+const getAlumniCoords = async (alumniId) => {
+  if (!alumniId) return { locationLat: null, locationLng: null };
+  await ensureAlumniLocationCoordsColumns();
+  const rows = await prisma.$queryRawUnsafe(
+    'SELECT location_lat, location_lng FROM "alumni" WHERE id = $1 LIMIT 1',
+    Number(alumniId)
+  ).catch(() => []);
+  const row = rows?.[0];
+  return {
+    locationLat: typeof row?.location_lat === 'number' ? row.location_lat : null,
+    locationLng: typeof row?.location_lng === 'number' ? row.location_lng : null,
+  };
+};
+
+const saveAlumniCoords = async (alumniId, body = {}) => {
+  if (!alumniId) return null;
+  const rawLat = body.locationLat !== undefined ? body.locationLat : body.location_lat;
+  const rawLng = body.locationLng !== undefined ? body.locationLng : body.location_lng;
+  if (rawLat === undefined && rawLng === undefined) {
+    return getAlumniCoords(alumniId);
+  }
+  await ensureAlumniLocationCoordsColumns();
+  const lat = rawLat === null || rawLat === '' ? null : Number(rawLat);
+  const lng = rawLng === null || rawLng === '' ? null : Number(rawLng);
+  const validLat = Number.isFinite(lat) ? lat : null;
+  const validLng = Number.isFinite(lng) ? lng : null;
+  await prisma.$executeRawUnsafe(
+    'UPDATE "alumni" SET "location_lat" = $1, "location_lng" = $2 WHERE id = $3',
+    validLat,
+    validLng,
+    Number(alumniId)
+  );
+  return { locationLat: validLat, locationLng: validLng };
+};
 
 // Rate limiters to prevent brute-force and registration spam
 const loginLimiter = rateLimit({
@@ -949,6 +1000,7 @@ router.get('/profile/:id', authMiddleware, async (req, res) => {
     }
     
     const role = teacher ? 'TEACHER' : (user.role || 'ALUMNI');
+    const alumniCoords = alumni?.id ? await getAlumniCoords(alumni.id) : { locationLat: null, locationLng: null };
     
     res.json({
       id: user.id,
@@ -980,6 +1032,10 @@ router.get('/profile/:id', authMiddleware, async (req, res) => {
         current_position: alumni.current_position,
         company: alumni.company,
         location: alumni.location,
+        locationLat: alumniCoords.locationLat,
+        locationLng: alumniCoords.locationLng,
+        location_lat: alumniCoords.locationLat,
+        location_lng: alumniCoords.locationLng,
         contactNumber: alumni.contact_number,
         contact_number: alumni.contact_number,
         skills: alumni.skills,
@@ -1350,6 +1406,7 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
           });
         }
         
+        const savedTeacherCoords = await saveAlumniCoords(updatedAlumni.id, req.body);
         updatedAlumni = {
           id: updatedAlumni.id,
           studentId: updatedAlumni.student_id,
@@ -1365,6 +1422,10 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
           current_position: updatedAlumni.current_position,
           company: updatedAlumni.company,
           location: updatedAlumni.location,
+          locationLat: savedTeacherCoords?.locationLat ?? null,
+          locationLng: savedTeacherCoords?.locationLng ?? null,
+          location_lat: savedTeacherCoords?.locationLat ?? null,
+          location_lng: savedTeacherCoords?.locationLng ?? null,
           contactNumber: updatedAlumni.contact_number,
           contact_number: updatedAlumni.contact_number,
           dateOfBirth: updatedAlumni.date_of_birth || null,
@@ -1507,6 +1568,7 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
           }
         }
         if (updatedAlumni) {
+          const savedAlumniCoords = await saveAlumniCoords(updatedAlumni.id, req.body);
           updatedAlumni = {
             id: updatedAlumni.id,
             studentId: updatedAlumni.student_id,
@@ -1522,6 +1584,10 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
             current_position: updatedAlumni.current_position,
             company: updatedAlumni.company,
             location: updatedAlumni.location,
+            locationLat: savedAlumniCoords?.locationLat ?? null,
+            locationLng: savedAlumniCoords?.locationLng ?? null,
+            location_lat: savedAlumniCoords?.locationLat ?? null,
+            location_lng: savedAlumniCoords?.locationLng ?? null,
             contactNumber: updatedAlumni.contact_number,
             contact_number: updatedAlumni.contact_number,
             dateOfBirth: updatedAlumni.date_of_birth || null,

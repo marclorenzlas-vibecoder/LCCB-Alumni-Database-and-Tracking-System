@@ -12,6 +12,7 @@ const FilterMenu = ({
   sections,
   onSelect,
   multiSelect = false,
+  showCheckboxes = true,
   panelTitle,
   panelSubtitle = 'Choose an option',
   panelWidthClass = 'w-80',
@@ -105,7 +106,7 @@ const FilterMenu = ({
                                 <p className="mt-1 truncate text-xs leading-snug text-gray-500">{item.description}</p>
                               )}
                             </div>
-                            {multiSelect ? (
+                            {multiSelect && showCheckboxes ? (
                               <span className={`mt-0.5 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border-2 transition ${isSelected ? 'border-blue-600 bg-blue-600' : 'border-gray-300 bg-white'}`}>
                                 {isSelected && (
                                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3 text-white">

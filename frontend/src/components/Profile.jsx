@@ -7,6 +7,7 @@ import { realtimeClient } from '../services/realtimeClient';
 import { toast } from 'react-toastify';
 import UserLayout from './UserLayout';
 import ConfirmModal from './ConfirmModal';
+import LocationMapPicker from './LocationMapPicker';
 
 const levelLabelMap = {
   INTEGRATED_SCHOOL: 'Integrated School',
@@ -144,7 +145,8 @@ const DEFAULT_PRIVACY_SETTINGS = {
   isCompanyPublic: false,
   isLocationPublic: false,
   isSocialLinksPublic: false,
-  isSkillsPublic: false
+  isSkillsPublic: false,
+  isAchievementsPublic: false
 };
 
 const pickPrivacyFlag = (source = {}, camelKey, snakeKey, fallback = false) => {
@@ -165,7 +167,8 @@ const normalizePrivacySettings = (alumni = {}) => ({
   isCompanyPublic: pickPrivacyFlag(alumni, 'isCompanyPublic', 'is_company_public', DEFAULT_PRIVACY_SETTINGS.isCompanyPublic),
   isLocationPublic: pickPrivacyFlag(alumni, 'isLocationPublic', 'is_location_public', DEFAULT_PRIVACY_SETTINGS.isLocationPublic),
   isSocialLinksPublic: pickPrivacyFlag(alumni, 'isSocialLinksPublic', 'is_social_links_public', DEFAULT_PRIVACY_SETTINGS.isSocialLinksPublic),
-  isSkillsPublic: pickPrivacyFlag(alumni, 'isSkillsPublic', 'is_skills_public', DEFAULT_PRIVACY_SETTINGS.isSkillsPublic)
+  isSkillsPublic: pickPrivacyFlag(alumni, 'isSkillsPublic', 'is_skills_public', DEFAULT_PRIVACY_SETTINGS.isSkillsPublic),
+  isAchievementsPublic: pickPrivacyFlag(alumni, 'isAchievementsPublic', 'is_achievements_public', DEFAULT_PRIVACY_SETTINGS.isAchievementsPublic)
 });
 
 const privacySettingsToAlumniFields = (settings = DEFAULT_PRIVACY_SETTINGS) => ({
@@ -194,7 +197,9 @@ const privacySettingsToAlumniFields = (settings = DEFAULT_PRIVACY_SETTINGS) => (
   isSocialLinksPublic: settings.isSocialLinksPublic,
   is_social_links_public: settings.isSocialLinksPublic,
   isSkillsPublic: settings.isSkillsPublic,
-  is_skills_public: settings.isSkillsPublic
+  is_skills_public: settings.isSkillsPublic,
+  isAchievementsPublic: settings.isAchievementsPublic,
+  is_achievements_public: settings.isAchievementsPublic
 });
 
 const EyeIcon = ({ hidden = false }) => (
@@ -334,6 +339,8 @@ const Profile = () => {
     currentPosition: '',
     company: '',
     location: '',
+    locationLat: null,
+    locationLng: null,
     contactNumber: '',
     skills: ''
   });
@@ -343,6 +350,8 @@ const Profile = () => {
   const [socialLinks, setSocialLinks] = useState([]);
   const [newSocialLink, setNewSocialLink] = useState({ url: '' });
   const [showAddSocialLink, setShowAddSocialLink] = useState(false);
+  const [editingSocialLinkId, setEditingSocialLinkId] = useState(null);
+  const [socialLinkSubmitting, setSocialLinkSubmitting] = useState(false);
   const [educationHistory, setEducationHistory] = useState([createEducationEntry()]);
   const [careerHistory, setCareerHistory] = useState([]);
   const [showCareerForm, setShowCareerForm] = useState(false);
@@ -351,12 +360,15 @@ const Profile = () => {
   const [careerSubmitting, setCareerSubmitting] = useState(false);
   const [profileAchievements, setProfileAchievements] = useState([]);
   const [showAchievementForm, setShowAchievementForm] = useState(false);
+  const [editingAchievementId, setEditingAchievementId] = useState(null);
+  const [editingAchievementWasPublic, setEditingAchievementWasPublic] = useState(false);
   const [achievementForm, setAchievementForm] = useState({
     title: '',
     category: '',
     date: '',
     description: '',
-    image: null
+    image: null,
+    shareToPublic: false
   });
   const [achievementSubmitting, setAchievementSubmitting] = useState(false);
   const [confirmModal, setConfirmModal] = useState({
@@ -450,6 +462,8 @@ const Profile = () => {
           currentPosition: normalizedAlumni?.currentPosition || prev.currentPosition || '',
           company: normalizedAlumni?.company || prev.company || '',
           location: normalizedAlumni?.location || prev.location || '',
+          locationLat: normalizedAlumni?.locationLat ?? normalizedAlumni?.location_lat ?? prev.locationLat ?? null,
+          locationLng: normalizedAlumni?.locationLng ?? normalizedAlumni?.location_lng ?? prev.locationLng ?? null,
           contactNumber: normalizedAlumni?.contactNumber || normalizedAlumni?.contact_number || prev.contactNumber || '',
           skills: normalizedAlumni?.skills || prev.skills || ''
         }));
@@ -506,6 +520,28 @@ const Profile = () => {
     }
   };
 
+  const resetAchievementForm = () => {
+    setEditingAchievementId(null);
+    setEditingAchievementWasPublic(false);
+    setAchievementForm({ title: '', category: '', date: '', description: '', image: null, shareToPublic: false });
+    setShowAchievementForm(false);
+  };
+
+  const handleStartEditAchievement = (ach) => {
+    const alreadyPublic = !ach.is_profile_only;
+    setEditingAchievementId(ach.id);
+    setEditingAchievementWasPublic(alreadyPublic);
+    setAchievementForm({
+      title: ach.title || '',
+      category: ach.category || '',
+      date: formatDateForInput(ach.date),
+      description: ach.description || '',
+      image: null,
+      shareToPublic: alreadyPublic
+    });
+    setShowAchievementForm(true);
+  };
+
   const handleSaveProfileAchievement = async () => {
     const alumniId = user?.alumni?.id;
     if (!alumniId) {
@@ -520,32 +556,61 @@ const Profile = () => {
     setAchievementSubmitting(true);
     try {
       const token = localStorage.getItem('token');
+      const isEditingExisting = Boolean(editingAchievementId);
+      const isPublicSubmission = Boolean(achievementForm.shareToPublic);
       const body = new FormData();
       body.append('alumni_id', String(alumniId));
       body.append('title', achievementForm.title.trim());
-      if (achievementForm.category.trim()) body.append('category', achievementForm.category.trim());
-      if (achievementForm.date) body.append('date', achievementForm.date);
-      if (achievementForm.description.trim()) body.append('description', achievementForm.description.trim());
+      body.append('category', achievementForm.category.trim());
+      body.append('date', achievementForm.date || '');
+      body.append('description', achievementForm.description.trim());
       if (achievementForm.image) body.append('image', achievementForm.image);
-      body.append('is_profile_only', 'true');
-      body.append('source', 'profile');
+      if (!isEditingExisting) {
+        body.append('is_profile_only', isPublicSubmission ? 'false' : 'true');
+        body.append('source', 'profile');
+        if (isPublicSubmission) {
+          const fullName = [formData.firstName, formData.lastName].filter(Boolean).join(' ').trim() || user?.username || '';
+          if (fullName) body.append('honoree_name', fullName);
+        }
+      } else if (!editingAchievementWasPublic && isPublicSubmission) {
+        body.append('is_profile_only', 'false');
+        const fullName = [formData.firstName, formData.lastName].filter(Boolean).join(' ').trim() || user?.username || '';
+        if (fullName) body.append('honoree_name', fullName);
+      }
 
-      const res = await fetch(`${API_BASE_URL}/achievements`, {
-        method: 'POST',
+      const url = isEditingExisting
+        ? `${API_BASE_URL}/achievements/${editingAchievementId}`
+        : `${API_BASE_URL}/achievements`;
+
+      const res = await fetch(url, {
+        method: isEditingExisting ? 'PUT' : 'POST',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         body
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to add achievement');
+        throw new Error(data.error || (isEditingExisting ? 'Failed to update achievement' : 'Failed to add achievement'));
       }
 
       await loadProfileAchievements(alumniId);
-      setAchievementForm({ title: '', category: '', date: '', description: '', image: null });
-      setShowAchievementForm(false);
-      toast.success('Achievement added to your profile!');
+      resetAchievementForm();
+      if (isEditingExisting) {
+        toast.success(
+          data.promoted_to_public
+            ? 'Achievement updated and submitted to the Achievements page for admin approval!'
+            : data.has_pending_edit
+              ? 'Your edit was submitted for admin approval!'
+              : 'Achievement updated successfully!'
+        );
+      } else {
+        toast.success(
+          isPublicSubmission
+            ? 'Achievement added and submitted to the Achievements page for admin approval!'
+            : 'Achievement added to your profile!'
+        );
+      }
     } catch (error) {
-      toast.error(error.message || 'Failed to add achievement');
+      toast.error(error.message || 'Failed to save achievement');
     } finally {
       setAchievementSubmitting(false);
     }
@@ -596,6 +661,8 @@ const Profile = () => {
         currentPosition: userData.alumni?.currentPosition || userData.alumni?.current_position || '',
         company: userData.alumni?.company || '',
         location: userData.alumni?.location || '',
+        locationLat: userData.alumni?.locationLat ?? userData.alumni?.location_lat ?? null,
+        locationLng: userData.alumni?.locationLng ?? userData.alumni?.location_lng ?? null,
         contactNumber: userData.alumni?.contactNumber || userData.alumni?.contact_number || '',
         skills: userData.alumni?.skills || ''
       });
@@ -714,35 +781,59 @@ const Profile = () => {
     });
   };
 
+  const resetSocialLinkForm = () => {
+    setEditingSocialLinkId(null);
+    setNewSocialLink({ url: '' });
+    setShowAddSocialLink(false);
+  };
+
+  const handleStartEditSocialLink = (link) => {
+    setEditingSocialLinkId(link.id);
+    setNewSocialLink({ url: link.url || '' });
+    setShowAddSocialLink(true);
+  };
+
   const handleAddSocialLink = async () => {
-    if (!newSocialLink.url) {
+    if (!newSocialLink.url.trim()) {
       toast.error('Please enter a URL');
       return;
     }
 
+    setSocialLinkSubmitting(true);
     try {
       const token = localStorage.getItem('token');
-      const response = await fetch(`${API_BASE_URL}/alumni/${user.alumni.id}/social-links`, {
-        method: 'POST',
+      const isEditingLink = Boolean(editingSocialLinkId);
+      const endpoint = isEditingLink
+        ? `${API_BASE_URL}/alumni/${user.alumni.id}/social-links/${editingSocialLinkId}`
+        : `${API_BASE_URL}/alumni/${user.alumni.id}/social-links`;
+
+      const response = await fetch(endpoint, {
+        method: isEditingLink ? 'PUT' : 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ url: newSocialLink.url })
+        body: JSON.stringify({ url: newSocialLink.url.trim() })
       });
 
       if (response.ok) {
-        const addedLink = await response.json();
-        setSocialLinks([...socialLinks, addedLink]);
-        setNewSocialLink({ url: '' });
-        setShowAddSocialLink(false);
-        toast.success('Social link added successfully!');
+        const savedLink = await response.json();
+        if (isEditingLink) {
+          setSocialLinks((prev) => prev.map((link) => (link.id === savedLink.id ? savedLink : link)));
+          toast.success('Social link updated successfully!');
+        } else {
+          setSocialLinks((prev) => [...prev, savedLink]);
+          toast.success('Social link added successfully!');
+        }
+        resetSocialLinkForm();
       } else {
-        toast.error('Failed to add social link');
+        toast.error(isEditingLink ? 'Failed to update social link' : 'Failed to add social link');
       }
     } catch (error) {
-      console.error('Error adding social link:', error);
-      toast.error('Error adding social link');
+      console.error('Error saving social link:', error);
+      toast.error('Error saving social link');
+    } finally {
+      setSocialLinkSubmitting(false);
     }
   };
 
@@ -817,6 +908,8 @@ const Profile = () => {
       formDataToSend.append('currentPosition', formData.currentPosition);
       formDataToSend.append('company', formData.company);
       formDataToSend.append('location', formData.location);
+      formDataToSend.append('locationLat', formData.location && formData.locationLat !== null ? String(formData.locationLat) : '');
+      formDataToSend.append('locationLng', formData.location && formData.locationLng !== null ? String(formData.locationLng) : '');
       formDataToSend.append('contactNumber', formData.contactNumber || '');
       formDataToSend.append('skills', formData.skills);
       formDataToSend.append('isStudentIdPublic', String(privacySettings.isStudentIdPublic));
@@ -832,6 +925,7 @@ const Profile = () => {
       formDataToSend.append('isLocationPublic', String(privacySettings.isLocationPublic));
       formDataToSend.append('isSocialLinksPublic', String(privacySettings.isSocialLinksPublic));
       formDataToSend.append('isSkillsPublic', String(privacySettings.isSkillsPublic));
+      formDataToSend.append('isAchievementsPublic', String(privacySettings.isAchievementsPublic));
       
       if (profileImageFile) {
         formDataToSend.append('profileImage', profileImageFile);
@@ -894,6 +988,8 @@ const Profile = () => {
       setEducationHistory(finalEducationHistory.length > 0 ? finalEducationHistory : [createEducationEntry()]);
       setPrivacySettings(privacySettings);
       setIsEditing(false);
+      resetCareerForm();
+      setShowAchievementForm(false);
       setProfileImageFile(null);
 
       fetchCooldowns(user.id);
@@ -1531,7 +1627,7 @@ const Profile = () => {
                     {renderUnlockMessage('company')}
                   </div>
 
-                  <div>
+                  <div className="sm:col-span-3">
                     <div className="mb-2 flex items-center justify-between gap-3">
                       <label className="block text-sm font-medium text-gray-700">
                         Location
@@ -1542,14 +1638,29 @@ const Profile = () => {
                         onToggle={() => togglePrivacy('isLocationPublic')}
                       />
                     </div>
-                    <input
-                      type="text"
-                      name="location"
-                      value={formData.location}
-                      onChange={handleChange}
-                      placeholder="e.g., Manila, Philippines"
-                      className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-colors disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
+                    <LocationMapPicker
+                      locationText={formData.location}
+                      lat={formData.locationLat}
+                      lng={formData.locationLng}
                       disabled={isFieldDisabled('location')}
+                      locationInputValue={formData.location}
+                      locationInputPlaceholder="e.g., Manila, Philippines (or pinpoint on the map)"
+                      onLocationInputChange={(nextVal) => {
+                        setFormData((prev) => ({
+                          ...prev,
+                          location: nextVal,
+                          locationLat: null,
+                          locationLng: null,
+                        }));
+                      }}
+                      onSelectLocation={({ address, lat, lng }) => {
+                        setFormData((prev) => ({
+                          ...prev,
+                          location: address,
+                          locationLat: lat,
+                          locationLng: lng,
+                        }));
+                      }}
                     />
                     {renderUnlockMessage('location')}
                   </div>
@@ -1875,7 +1986,15 @@ const Profile = () => {
                     </div>
                     <button
                       type="button"
-                      onClick={() => setShowAddSocialLink(!showAddSocialLink)}
+                      onClick={() => {
+                        if (showAddSocialLink) {
+                          resetSocialLinkForm();
+                        } else {
+                          setEditingSocialLinkId(null);
+                          setNewSocialLink({ url: '' });
+                          setShowAddSocialLink(true);
+                        }
+                      }}
                       className="app-secondary-button px-3 py-1.5 text-sm"
                     >
                       {showAddSocialLink ? 'Cancel' : 'Add Link'}
@@ -1885,7 +2004,9 @@ const Profile = () => {
                   {showAddSocialLink && (
                     <div className="bg-gray-50 p-4 rounded-lg mb-4">
                       <div>
-                        <label className="block text-xs font-medium text-gray-600 mb-1">URL</label>
+                        <label className="block text-xs font-medium text-gray-600 mb-1">
+                          {editingSocialLinkId ? 'Edit Social Link URL' : 'URL'}
+                        </label>
                         <input
                           type="url"
                           value={newSocialLink.url}
@@ -1897,9 +2018,18 @@ const Profile = () => {
                       <button
                         type="button"
                         onClick={handleAddSocialLink}
-                        className="mt-3 app-primary-button-sm"
+                        disabled={socialLinkSubmitting}
+                        className="mt-3 inline-flex items-center gap-2 app-primary-button-sm disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        Add Link
+                        {socialLinkSubmitting && (
+                          <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+                          </svg>
+                        )}
+                        {socialLinkSubmitting
+                          ? (editingSocialLinkId ? 'Updating...' : 'Adding...')
+                          : (editingSocialLinkId ? 'Update Link' : 'Add Link')}
                       </button>
                     </div>
                   )}
@@ -1907,9 +2037,9 @@ const Profile = () => {
                   <div className="space-y-2">
                     {socialLinks.length > 0 ? (
                       socialLinks.map((link) => (
-                        <div key={link.id} className="flex items-center justify-between p-3 bg-white border border-gray-200 rounded-lg">
-                          <div className="flex items-center gap-3">
-                            <span className="text-sm font-medium text-gray-700">{link.platform}</span>
+                        <div key={link.id} className="flex items-center justify-between gap-3 p-3 bg-white border border-gray-200 rounded-lg">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span className="text-sm font-medium text-gray-700 shrink-0">{link.platform}</span>
                             <a
                               href={link.url}
                               target="_blank"
@@ -1919,13 +2049,22 @@ const Profile = () => {
                               {link.url}
                             </a>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSocialLink(link.id)}
-                            className="text-red-600 hover:text-red-700 text-sm font-medium"
-                          >
-                            Delete
-                          </button>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditSocialLink(link)}
+                              className="text-blue-600 hover:text-blue-700 text-sm font-medium"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSocialLink(link.id)}
+                              className="text-red-600 hover:text-red-700 text-sm font-medium"
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </div>
                       ))
                     ) : (
@@ -1938,15 +2077,30 @@ const Profile = () => {
                 <div className="sm:col-span-2 mt-4 pt-6 border-t border-gray-200">
                   <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div>
-                      <label className="block text-sm font-medium text-gray-700">Achievements</label>
-                      <p className="text-xs text-gray-500">Add personal achievements to display on your profile.</p>
+                      <div className="flex items-center gap-3">
+                        <h4 className="text-base font-semibold text-gray-900">Achievements</h4>
+                        <PrivacyToggle
+                          label="Achievements"
+                          isPublic={privacySettings.isAchievementsPublic}
+                          onToggle={() => togglePrivacy('isAchievementsPublic')}
+                        />
+                      </div>
+                      <p className="mt-1 text-xs text-gray-500">Add personal achievements to display on your profile.</p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setShowAchievementForm((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-semibold text-blue-700 transition-colors hover:bg-blue-100"
+                      onClick={() => {
+                        if (showAchievementForm) {
+                          resetAchievementForm();
+                        } else {
+                          setEditingAchievementId(null);
+                          setAchievementForm({ title: '', category: '', date: '', description: '', image: null, shareToPublic: false });
+                          setShowAchievementForm(true);
+                        }
+                      }}
+                      className="app-secondary-button px-3 py-1.5 text-sm"
                     >
-                      {showAchievementForm ? 'Cancel' : '+ Add Achievement'}
+                      {showAchievementForm ? 'Cancel' : 'Add Achievement'}
                     </button>
                   </div>
 
@@ -2001,6 +2155,20 @@ const Profile = () => {
                             className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100"
                           />
                         </div>
+                        {(!editingAchievementId || !editingAchievementWasPublic) && (
+                          <label className="sm:col-span-2 flex items-start gap-2.5 rounded-lg border border-blue-100 bg-white px-3 py-2.5 text-xs text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(achievementForm.shareToPublic)}
+                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, shareToPublic: e.target.checked }))}
+                              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span>
+                              <span className="font-semibold text-slate-900">Also submit to the public Achievements page</span>
+                              <span className="block text-[11px] text-slate-500">Requires admin approval before appearing publicly on the Achievements page.</span>
+                            </span>
+                          </label>
+                        )}
                       </div>
                       <div className="flex justify-end">
                         <button
@@ -2009,7 +2177,15 @@ const Profile = () => {
                           disabled={achievementSubmitting}
                           className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          {achievementSubmitting ? 'Saving...' : 'Save Achievement'}
+                          {achievementSubmitting && (
+                            <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+                            </svg>
+                          )}
+                          {achievementSubmitting
+                            ? (editingAchievementId ? 'Updating...' : 'Saving...')
+                            : (editingAchievementId ? 'Update Achievement' : 'Save Achievement')}
                         </button>
                       </div>
                     </div>
@@ -2021,28 +2197,62 @@ const Profile = () => {
                         No achievements added to your profile yet.
                       </p>
                     ) : (
-                      profileAchievements.map((ach) => (
-                        <div key={ach.id} className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-900">{ach.title}</p>
-                            {(ach.category || ach.date) && (
-                              <p className="text-xs text-slate-500 mt-0.5">
-                                {[ach.category, ach.date ? new Date(ach.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null].filter(Boolean).join(' · ')}
-                              </p>
-                            )}
-                            {ach.description && (
-                              <p className="mt-1.5 text-sm text-slate-600 line-clamp-2">{ach.description}</p>
+                      profileAchievements.map((ach) => {
+                        const isTagged = Boolean(ach.is_tagged_achievement);
+                        const isPendingPublic = String(ach.approval_status || '').toUpperCase() === 'PENDING';
+                        const isFeaturedPublic = !ach.is_profile_only && !isTagged && String(ach.approval_status || '').toUpperCase() === 'APPROVED';
+                        const canDelete = !isTagged && Number(ach.alumni_id) === Number(user?.alumni?.id);
+                        return (
+                          <div key={ach.id} className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-semibold text-slate-900">{ach.title}</p>
+                                {isTagged && (
+                                  <span className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                                    Tagged
+                                  </span>
+                                )}
+                                {isPendingPublic && (
+                                  <span className="inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 ring-1 ring-amber-200">
+                                    Pending Approval
+                                  </span>
+                                )}
+                                {isFeaturedPublic && (
+                                  <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                    Published
+                                  </span>
+                                )}
+                              </div>
+                              {(ach.category || ach.date) && (
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                  {[ach.category, ach.date ? new Date(ach.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null].filter(Boolean).join(' · ')}
+                                </p>
+                              )}
+                              {ach.description && (
+                                <p className="mt-1.5 text-sm text-slate-600 line-clamp-2">{ach.description}</p>
+                              )}
+                            </div>
+                            {canDelete && (
+                              <div className="flex items-center gap-3 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditAchievement(ach)}
+                                  className="text-xs font-semibold text-blue-600 hover:text-blue-700"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteProfileAchievement(ach.id)}
+                                  className="text-xs font-semibold text-red-600 hover:text-red-700"
+                                >
+                                  Delete
+                                </button>
+                              </div>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteProfileAchievement(ach.id)}
-                            className="shrink-0 text-xs font-semibold text-red-600 hover:text-red-700"
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -2094,6 +2304,7 @@ const Profile = () => {
                     const primaryEducation = getPrimaryEducation(syncedResetEducationHistory);
                     setIsEditing(false);
                     resetCareerForm();
+                    setShowAchievementForm(false);
                     setEducationHistory(syncedResetEducationHistory);
                     setFormData({
                       username: user.username || '',
@@ -2111,6 +2322,8 @@ const Profile = () => {
                       currentPosition: user.alumni?.currentPosition || user.alumni?.current_position || '',
                       company: user.alumni?.company || '',
                       location: user.alumni?.location || '',
+                      locationLat: user.alumni?.locationLat ?? user.alumni?.location_lat ?? null,
+                      locationLng: user.alumni?.locationLng ?? user.alumni?.location_lng ?? null,
                       contactNumber: user.alumni?.contactNumber || user.alumni?.contact_number || '',
                       skills: user.alumni?.skills || ''
                     });
@@ -2276,7 +2489,7 @@ const Profile = () => {
                     </div>
                     <p className="text-lg text-gray-900">{profileAlumni.company || formData.company || 'Not set'}</p>
                   </div>
-                  <div>
+                  <div className="sm:col-span-2">
                     <div className="mb-1 flex items-center justify-between gap-3">
                       <label className="block text-sm font-medium text-gray-500">Location</label>
                       <PrivacyToggle
@@ -2287,6 +2500,14 @@ const Profile = () => {
                       />
                     </div>
                     <p className="text-lg text-gray-900">{profileAlumni.location || formData.location || 'Not set'}</p>
+                    {(profileAlumni.location || formData.location) && (
+                      <LocationMapPicker
+                        readOnly
+                        locationText={profileAlumni.location || formData.location}
+                        lat={profileAlumni.locationLat ?? profileAlumni.location_lat ?? formData.locationLat}
+                        lng={profileAlumni.locationLng ?? profileAlumni.location_lng ?? formData.locationLng}
+                      />
+                    )}
                   </div>
                   <div className="sm:col-span-2">
                     <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -2299,118 +2520,7 @@ const Profile = () => {
                           disabled
                         />
                       </div>
-                      {user?.alumni?.id && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (showCareerForm) {
-                              resetCareerForm();
-                            } else {
-                              setEditingCareerId(null);
-                              setCareerForm(createCareerForm());
-                              setShowCareerForm(true);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100"
-                        >
-                          {showCareerForm ? 'Cancel' : '+ Add Employment'}
-                        </button>
-                      )}
                     </div>
-
-                    {showCareerForm && !isEditing && (
-                      <div className="mb-4 rounded-xl border border-blue-100 bg-blue-50/50 p-4">
-                        <h5 className="mb-3 text-sm font-semibold text-slate-900">
-                          {editingCareerId ? 'Edit Employment Record' : 'Add Employment Record'}
-                        </h5>
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Position *</label>
-                            <input
-                              type="text"
-                              name="job_title"
-                              value={careerForm.job_title}
-                              onChange={handleCareerFormChange}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Company *</label>
-                            <input
-                              type="text"
-                              name="company"
-                              value={careerForm.company}
-                              onChange={handleCareerFormChange}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Start Date</label>
-                            <input
-                              type="date"
-                              name="start_date"
-                              value={careerForm.start_date}
-                              onChange={handleCareerFormChange}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">End Date</label>
-                            <input
-                              type="date"
-                              name="end_date"
-                              value={careerForm.end_date}
-                              onChange={handleCareerFormChange}
-                              disabled={careerForm.is_current}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
-                            />
-                          </div>
-                          <label className="flex items-center gap-2 rounded-lg border border-blue-100 bg-white px-3 py-2 text-sm font-medium text-slate-700 sm:col-span-2">
-                            <input
-                              type="checkbox"
-                              name="is_current"
-                              checked={careerForm.is_current}
-                              onChange={handleCareerFormChange}
-                              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                            />
-                            I currently work here
-                          </label>
-                          <div className="sm:col-span-2">
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Program Match</label>
-                            <select
-                              name="program_alignment"
-                              value={careerForm.program_alignment || 'NEEDS_REVIEW'}
-                              onChange={handleCareerFormChange}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            >
-                              <option value="ALIGNED">Related</option>
-                              <option value="NOT_ALIGNED">Not Related</option>
-                              <option value="NEEDS_REVIEW">Not Specified</option>
-                            </select>
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Description</label>
-                            <textarea
-                              name="description"
-                              value={careerForm.description}
-                              onChange={handleCareerFormChange}
-                              rows="3"
-                              className="w-full resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                        </div>
-                        <div className="mt-4 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={handleSaveCareer}
-                            disabled={careerSubmitting}
-                            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-                          >
-                            {careerSubmitting ? 'Saving...' : editingCareerId ? 'Update Employment' : 'Save Employment'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
 
                     <div className="space-y-3">
                       {careerHistory.length === 0 ? (
@@ -2428,20 +2538,6 @@ const Profile = () => {
                               </p>
                             </div>
                             <ProgramMatchReview value={career.program_alignment} notes={career.alignment_notes} />
-                            {user?.alumni?.id && (
-                              <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                                <label className="text-xs font-semibold uppercase tracking-wide text-slate-500">Program Match</label>
-                                <select
-                                  value={career.program_alignment || 'NEEDS_REVIEW'}
-                                  onChange={(e) => handleUpdateCareerProgramMatch(career.id, e.target.value)}
-                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                                >
-                                  <option value="ALIGNED">Related</option>
-                                  <option value="NOT_ALIGNED">Not Related</option>
-                                  <option value="NEEDS_REVIEW">Not Specified</option>
-                                </select>
-                              </div>
-                            )}
                             {career.description && <p className="mt-2 text-sm text-slate-600">{career.description}</p>}
                           </div>
                         ))
@@ -2473,83 +2569,15 @@ const Profile = () => {
                     <p className="text-gray-900">{socialLinks.length > 0 ? `${socialLinks.length} link${socialLinks.length === 1 ? '' : 's'} added` : 'No social links added yet'}</p>
                   </div>
                   <div className="sm:col-span-2 mt-4 pt-6 border-t border-gray-200">
-                    <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="mb-3 flex items-center gap-3">
                       <label className="block text-sm font-medium text-gray-500">Achievements</label>
-                      {user?.alumni?.id && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAchievementForm((prev) => !prev)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100"
-                        >
-                          {showAchievementForm ? 'Cancel' : '+ Add Achievement'}
-                        </button>
-                      )}
+                      <PrivacyToggle
+                        label="Achievements"
+                        isPublic={privacySettings.isAchievementsPublic}
+                        onToggle={() => togglePrivacy('isAchievementsPublic')}
+                        disabled
+                      />
                     </div>
-
-                    {showAchievementForm && !isEditing && (
-                      <div className="mb-4 rounded-xl border border-blue-100 bg-blue-50/40 p-4 space-y-3">
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div className="sm:col-span-2">
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Title *</label>
-                            <input
-                              type="text"
-                              value={achievementForm.title}
-                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, title: e.target.value }))}
-                              placeholder="e.g. Top 10 Board Passer, Best Capstone Project"
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Category</label>
-                            <input
-                              type="text"
-                              value={achievementForm.category}
-                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, category: e.target.value }))}
-                              placeholder="e.g. Academic, Career, Award"
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Date</label>
-                            <input
-                              type="date"
-                              value={achievementForm.date}
-                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, date: e.target.value }))}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Description</label>
-                            <textarea
-                              rows="3"
-                              value={achievementForm.description}
-                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, description: e.target.value }))}
-                              placeholder="Share details about this achievement..."
-                              className="w-full resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="mb-1 block text-xs font-semibold text-slate-600">Photo / Certificate (optional)</label>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              onChange={(e) => setAchievementForm((prev) => ({ ...prev, image: e.target.files?.[0] || null }))}
-                              className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100"
-                            />
-                          </div>
-                        </div>
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            onClick={handleSaveProfileAchievement}
-                            disabled={achievementSubmitting}
-                            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-                          >
-                            {achievementSubmitting ? 'Saving...' : 'Save Achievement'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
 
                     <div className="space-y-3">
                       {profileAchievements.length === 0 ? (
@@ -2557,22 +2585,44 @@ const Profile = () => {
                           No achievements added yet.
                         </p>
                       ) : (
-                        profileAchievements.map((ach) => (
-                          <div key={ach.id} className="rounded-xl border border-slate-200 bg-white px-4 py-3">
-                            <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
-                              <div>
-                                <p className="font-semibold text-slate-900">{ach.title}</p>
-                                {ach.category && <p className="text-xs font-medium text-blue-700">{ach.category}</p>}
+                        profileAchievements.map((ach) => {
+                          const isTagged = Boolean(ach.is_tagged_achievement);
+                          const isPendingPublic = String(ach.approval_status || '').toUpperCase() === 'PENDING';
+                          const isFeaturedPublic = !ach.is_profile_only && !isTagged && String(ach.approval_status || '').toUpperCase() === 'APPROVED';
+                          return (
+                            <div key={ach.id} className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+                              <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <p className="font-semibold text-slate-900">{ach.title}</p>
+                                    {isTagged && (
+                                      <span className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                                        Tagged
+                                      </span>
+                                    )}
+                                    {isPendingPublic && (
+                                      <span className="inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 ring-1 ring-amber-200">
+                                        Pending Approval
+                                      </span>
+                                    )}
+                                    {isFeaturedPublic && (
+                                      <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                                        Published
+                                      </span>
+                                    )}
+                                  </div>
+                                  {ach.category && <p className="text-xs font-medium text-blue-700">{ach.category}</p>}
+                                </div>
+                                {ach.date && (
+                                  <p className="text-xs text-slate-500">
+                                    {new Date(ach.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                                  </p>
+                                )}
                               </div>
-                              {ach.date && (
-                                <p className="text-xs text-slate-500">
-                                  {new Date(ach.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                                </p>
-                              )}
+                              {ach.description && <p className="mt-2 text-sm text-slate-600 line-clamp-2">{ach.description}</p>}
                             </div>
-                            {ach.description && <p className="mt-2 text-sm text-slate-600 line-clamp-2">{ach.description}</p>}
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>

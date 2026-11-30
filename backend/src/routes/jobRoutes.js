@@ -44,6 +44,44 @@ const getAuthenticatedAlumniId = async (req) => {
   return null;
 };
 
+let targetProgramsColumnPromise = null;
+const ensureTargetProgramsColumn = () => {
+  if (!targetProgramsColumnPromise) {
+    targetProgramsColumnPromise = prisma.$executeRawUnsafe(
+      'ALTER TABLE "job_posting" ADD COLUMN IF NOT EXISTS "target_programs" JSONB NOT NULL DEFAULT \'[]\'::jsonb'
+    ).catch((err) => {
+      targetProgramsColumnPromise = null;
+      console.warn('Could not ensure job_posting.target_programs column:', err?.message || err);
+    });
+  }
+  return targetProgramsColumnPromise;
+};
+
+const parseTargetPrograms = (raw) => {
+  if (!raw) return [];
+  let list = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const val = String(item || '').trim();
+    if (!val) continue;
+    const key = val.toUpperCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(val);
+    }
+  }
+  return out;
+};
+
 const normalizeJobRow = (row) => {
   if (!row) return null;
 
@@ -55,6 +93,7 @@ const normalizeJobRow = (row) => {
     company: row.company,
     location: row.location,
     department: row.department,
+    target_programs: parseTargetPrograms(row.target_programs),
     job_type: row.job_type,
     salary_range: row.salary_range,
     requirements: row.requirements,
@@ -127,6 +166,7 @@ const selectJobSql = `
     jp.company,
     jp.location,
     jp.department,
+    COALESCE(jp.target_programs, '[]'::jsonb) AS target_programs,
     jp.job_type,
     jp.salary_range,
     jp.requirements,
@@ -170,7 +210,8 @@ const getJobById = async (client, id) => {
 // Get all approved job postings
 router.get('/', async (req, res) => {
   try {
-    const rows = await prisma.$queryRawUnsafe(`${selectJobSql} WHERE jp.approval_status = 'APPROVED' ORDER BY jp.created_at DESC`);
+    await ensureTargetProgramsColumn();
+    const rows = await prisma.$queryRawUnsafe(`${selectJobSql} WHERE jp.approval_status = 'APPROVED' ORDER BY jp.created_at DESC NULLS LAST, jp.id DESC`);
     res.json(rows.map(normalizeJobRow));
   } catch (error) {
     console.error('Error fetching job postings:', error);
@@ -184,6 +225,7 @@ router.get('/pending', authenticateToken, async (req, res) => {
     if (!isStaffRequest(req)) {
       return res.status(403).json({ error: 'Access denied. Admin or Teacher privileges required.' });
     }
+    await ensureTargetProgramsColumn();
     const rows = await prisma.$queryRawUnsafe(`${selectJobSql} WHERE jp.approval_status = 'PENDING' ORDER BY jp.created_at DESC, jp.id DESC`);
     res.json(rows.map(normalizeJobRow));
   } catch (error) {
@@ -195,6 +237,7 @@ router.get('/pending', authenticateToken, async (req, res) => {
 // Get job posting by ID
 router.get('/:id', async (req, res) => {
   try {
+    await ensureTargetProgramsColumn();
     const job = await getJobById(prisma, req.params.id);
 
     if (!job) {
@@ -265,12 +308,14 @@ router.post('/parse-job', authenticateToken, handleScanUpload, async (req, res) 
 // Create new external job posting
 router.post('/', authenticateToken, async (req, res) => {
   try {
+    await ensureTargetProgramsColumn();
     const {
       posted_by_alumni_id,
       job_title,
       company,
       location,
       department,
+      target_programs,
       job_type,
       salary_range,
       requirements,
@@ -281,12 +326,18 @@ router.post('/', authenticateToken, async (req, res) => {
     } = req.body;
 
     const normalizedApplicationUrl = normalizeApplicationUrl(application_url, { required: true });
+    const parsedTargetPrograms = parseTargetPrograms(target_programs);
 
-    if (!job_title || !company) {
+    if (!job_title || !company || !String(location || '').trim() || !application_deadline || parsedTargetPrograms.length === 0) {
       return res.status(400).json({
-        error: 'Missing required fields',
-        required: ['job_title', 'company', 'application_url']
+        error: 'Job title, company, company address/location, application deadline, application link, and at least one target program are required.',
+        required: ['job_title', 'company', 'location', 'application_deadline', 'application_url', 'target_programs']
       });
+    }
+
+    const parsedDeadline = new Date(application_deadline);
+    if (Number.isNaN(parsedDeadline.getTime())) {
+      return res.status(400).json({ error: 'Please provide a valid application deadline.' });
     }
 
     const authenticatedAlumniId = await getAuthenticatedAlumniId(req);
@@ -341,6 +392,11 @@ router.post('/', authenticateToken, async (req, res) => {
       `;
 
       const createdId = Number(inserted?.[0]?.id);
+      await tx.$executeRawUnsafe(
+        'UPDATE "job_posting" SET "target_programs" = $1::jsonb WHERE id = $2',
+        JSON.stringify(parsedTargetPrograms),
+        createdId
+      );
       return getJobById(tx, createdId);
     });
 
@@ -387,6 +443,7 @@ router.post('/', authenticateToken, async (req, res) => {
 // Update job posting
 router.put('/:id', authenticateToken, async (req, res) => {
   try {
+    await ensureTargetProgramsColumn();
     const { id } = req.params;
     const oldJob = await getJobById(prisma, id);
 
@@ -448,6 +505,15 @@ router.put('/:id', authenticateToken, async (req, res) => {
         where: { id: Number(id) },
         data: updateData
       });
+    }
+
+    if (req.body.target_programs !== undefined) {
+      const parsedTargetPrograms = parseTargetPrograms(req.body.target_programs);
+      await prisma.$executeRawUnsafe(
+        'UPDATE "job_posting" SET "target_programs" = $1::jsonb, "updated_at" = NOW() WHERE id = $2',
+        JSON.stringify(parsedTargetPrograms),
+        Number(id)
+      );
     }
 
     if (!isStaff) {

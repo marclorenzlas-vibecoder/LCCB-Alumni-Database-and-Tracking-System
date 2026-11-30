@@ -1,4 +1,5 @@
 const express = require("express");
+const jwt = require("jsonwebtoken");
 const { PrismaClient } = require("@prisma/client");
 const { broadcastUpdate } = require("../services/realtimeService");
 const { authenticateToken } = require("../middleware/auth");
@@ -7,6 +8,23 @@ const notificationService = require("../services/notificationService");
 const prisma = require('../config/prisma');
 const router = express.Router();
 const { uploadToSupabase } = require('../services/storageService');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+
+const softAuth = (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers["x-access-token"] || "";
+    const token = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : authHeader.trim();
+    if (token) {
+      req.user = jwt.verify(token, JWT_SECRET);
+    }
+  } catch {
+    // Ignore invalid/expired token for optional auth
+  }
+  next();
+};
 
 const genderNeutralize = (text) => {
   if (!text) return text;
@@ -43,7 +61,25 @@ const ensureAchievementProfileOnlyColumn = () => {
         'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "batch_label" TEXT'
       ),
       prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "program_label" TEXT'
+      ),
+      prisma.$executeRawUnsafe(
         'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "posted_by_name" TEXT'
+      ),
+      prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "honoree_name" TEXT'
+      ),
+      prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "posted_by_user_id" INTEGER'
+      ),
+      prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "pending_action" TEXT NOT NULL DEFAULT \'CREATE\''
+      ),
+      prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "pending_edit_payload" JSONB'
+      ),
+      prisma.$executeRawUnsafe(
+        'ALTER TABLE "achievement" ADD COLUMN IF NOT EXISTS "tagged_alumni" JSONB NOT NULL DEFAULT \'[]\'::jsonb'
       ),
     ]).catch((err) => {
       ensureProfileOnlyColPromise = null;
@@ -80,6 +116,68 @@ const getAuthenticatedAlumniId = async (req) => {
   return null;
 };
 
+const parseTaggedAlumni = (raw) => {
+  if (!raw) return [];
+  let list = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const id = Number(item.id);
+    const name = String(item.name || `${item.first_name || ''} ${item.last_name || ''}`).trim();
+    if (!Number.isFinite(id) || id <= 0 || !name || seen.has(id)) continue;
+    seen.add(id);
+    result.push({
+      id,
+      name,
+      profile_image: item.profile_image || item.profileImage || null,
+    });
+  }
+  return result;
+};
+
+const notifyTaggedAlumni = async (taggedAlumni, { achievementId, title, posterName, posterUserId }) => {
+  const list = parseTaggedAlumni(taggedAlumni);
+  if (list.length === 0) return;
+  try {
+    const alumniIds = list.map((t) => t.id);
+    const alumniRows = await prisma.alumni.findMany({
+      where: { id: { in: alumniIds } },
+      select: { id: true, user_id: true },
+    });
+    const userIds = Array.from(
+      new Set(
+        alumniRows
+          .map((a) => a.user_id)
+          .filter((uid) => Number.isFinite(Number(uid)) && Number(uid) > 0 && Number(uid) !== Number(posterUserId))
+      )
+    );
+    if (!userIds.length) return;
+    const actor = posterName || 'An alumni';
+    await Promise.allSettled(
+      userIds.map((uid) =>
+        notificationService.createUserNotification(Number(uid), {
+          type: 'ACHIEVEMENT',
+          title: 'You were tagged in an achievement',
+          message: `${actor} tagged you in "${title}".`,
+          link: `/achievements/${achievementId}`,
+          senderName: actor,
+        })
+      )
+    );
+  } catch (err) {
+    console.warn('Failed notifying tagged alumni:', err?.message || err);
+  }
+};
+
 const mapAchievementRow = (row) => ({
   id: row.id,
   alumni_id: row.alumni_id,
@@ -91,12 +189,19 @@ const mapAchievementRow = (row) => ({
   approval_status: row.approval_status || 'APPROVED',
   achievement_scope: row.achievement_scope || 'INDIVIDUAL',
   batch_label: row.batch_label || null,
+  program_label: row.program_label || null,
   posted_by_name: row.posted_by_name || null,
+  honoree_name: row.honoree_name || null,
+  posted_by_user_id: row.posted_by_user_id ? Number(row.posted_by_user_id) : null,
+  pending_action: row.pending_action || 'CREATE',
+  tagged_alumni: parseTaggedAlumni(row.tagged_alumni),
   alumni: (row.first_name || row.last_name || row.email)
     ? {
         first_name: row.first_name,
         last_name: row.last_name,
         email: row.email,
+        ...(row.alumni_course !== undefined ? { course: row.alumni_course } : {}),
+        ...(row.alumni_batch !== undefined ? { batch: row.alumni_batch } : {}),
         ...(row.profile_image !== undefined ? { profile_image: row.profile_image } : {}),
       }
     : null,
@@ -111,8 +216,13 @@ router.get("/", async (req, res) => {
              ach.approval_status::text AS approval_status,
              COALESCE(ach.achievement_scope, 'INDIVIDUAL') AS achievement_scope,
              ach.batch_label,
+             ach.program_label,
              ach.posted_by_name,
-             a.first_name, a.last_name, a.email
+             ach.honoree_name,
+             ach.posted_by_user_id,
+             COALESCE(ach.pending_action, 'CREATE') AS pending_action,
+             COALESCE(ach.tagged_alumni, '[]'::jsonb) AS tagged_alumni,
+             a.first_name, a.last_name, a.email, a.course AS alumni_course, a.batch AS alumni_batch
       FROM achievement ach
       LEFT JOIN alumni a ON a.id = ach.alumni_id
       WHERE ach.approval_status = 'APPROVED'
@@ -126,7 +236,64 @@ router.get("/", async (req, res) => {
   }
 });
 
-// Get pending achievements for admin/teacher review
+const normalizeDateKey = (value) => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
+  return date.toISOString().slice(0, 10);
+};
+
+const buildAchievementEditChanges = (original, proposed) => {
+  const changes = [];
+  const origTitle = String(original.title || '').trim();
+  const nextTitle = String(proposed.title || '').trim();
+  if (origTitle !== nextTitle) {
+    changes.push({ field: 'title', label: 'Title', before: origTitle, after: nextTitle });
+  }
+
+  const origHonoree = String(original.honoree_name || '').trim();
+  const nextHonoree = String(proposed.honoree_name || '').trim();
+  if (origHonoree !== nextHonoree) {
+    changes.push({ field: 'honoree_name', label: 'Alumni Name', before: origHonoree, after: nextHonoree });
+  }
+
+  const origDesc = String(original.description || '').trim();
+  const nextDesc = String(proposed.description || '').trim();
+  if (origDesc !== nextDesc) {
+    changes.push({ field: 'description', label: 'Description', before: origDesc, after: nextDesc });
+  }
+
+  if (normalizeDateKey(original.date) !== normalizeDateKey(proposed.date)) {
+    changes.push({ field: 'date', label: 'Date', before: original.date || null, after: proposed.date || null });
+  }
+
+  const origImage = original.image || null;
+  const nextImage = proposed.image || null;
+  if (origImage !== nextImage) {
+    changes.push({ field: 'image', label: 'Media', before: origImage, after: nextImage });
+  }
+
+  const origTagged = Array.isArray(original.tagged_alumni) ? original.tagged_alumni : [];
+  const nextTagged = Array.isArray(proposed.tagged_alumni) ? proposed.tagged_alumni : [];
+  const origIds = new Set(origTagged.map((p) => Number(p.id)));
+  const nextIds = new Set(nextTagged.map((p) => Number(p.id)));
+  const added = nextTagged.filter((p) => !origIds.has(Number(p.id)));
+  const removed = origTagged.filter((p) => !nextIds.has(Number(p.id)));
+  if (added.length > 0 || removed.length > 0) {
+    changes.push({
+      field: 'tagged_alumni',
+      label: 'Tagged Alumni',
+      before: origTagged,
+      after: nextTagged,
+      added,
+      removed,
+    });
+  }
+
+  return changes;
+};
+
+// Get pending achievements for admin/teacher review (both new pending posts and pending edits)
 router.get("/pending", authenticateToken, async (req, res) => {
   try {
     if (!isStaffRequest(req)) {
@@ -139,38 +306,123 @@ router.get("/pending", authenticateToken, async (req, res) => {
              COALESCE(ach.achievement_scope, 'INDIVIDUAL') AS achievement_scope,
              ach.batch_label,
              ach.posted_by_name,
+             ach.honoree_name,
+             ach.posted_by_user_id,
+             COALESCE(ach.pending_action, 'CREATE') AS pending_action,
+             COALESCE(ach.tagged_alumni, '[]'::jsonb) AS tagged_alumni,
+             ach.pending_edit_payload,
              a.first_name, a.last_name, a.email, a.profile_image
       FROM achievement ach
       LEFT JOIN alumni a ON a.id = ach.alumni_id
       WHERE ach.approval_status = 'PENDING'
+         OR ach.pending_edit_payload IS NOT NULL
       ORDER BY ach.id DESC
     `);
-    res.json(rows.map(mapAchievementRow));
+    res.json(
+      rows.map((row) => {
+        const mapped = mapAchievementRow(row);
+        const editPayload =
+          row.pending_edit_payload && typeof row.pending_edit_payload === 'object'
+            ? row.pending_edit_payload
+            : null;
+        if (editPayload) {
+          const proposed = {
+            ...mapped,
+            title: editPayload.title !== undefined ? editPayload.title : mapped.title,
+            category: editPayload.category !== undefined ? editPayload.category : mapped.category,
+            description: editPayload.description !== undefined ? editPayload.description : mapped.description,
+            date: editPayload.date !== undefined ? editPayload.date : mapped.date,
+            image: editPayload.image !== undefined ? editPayload.image : mapped.image,
+            honoree_name: editPayload.honoree_name !== undefined ? editPayload.honoree_name : mapped.honoree_name,
+            tagged_alumni: editPayload.tagged_alumni !== undefined ? parseTaggedAlumni(editPayload.tagged_alumni) : mapped.tagged_alumni,
+            pending_action: 'EDIT',
+            has_pending_edit: true,
+          };
+          return {
+            ...proposed,
+            edit_changes: buildAchievementEditChanges(mapped, proposed),
+          };
+        }
+        return mapped;
+      })
+    );
   } catch (error) {
     console.error("Error fetching pending achievements:", error);
     res.status(500).json({ error: "Failed to fetch pending achievements" });
   }
 });
 
-// Get all approved achievements for an alumni (includes profile-only and admin-approved page achievements)
-router.get("/alumni/:alumniId", async (req, res) => {
+// Get profile-only achievements for an alumni (strictly separate from Achievements page posts)
+router.get("/alumni/:alumniId", softAuth, async (req, res) => {
   try {
     await ensureAchievementProfileOnlyColumn();
     const { alumniId } = req.params;
+    const numericAlumniId = Number(alumniId);
+    const alumniRows = await prisma.$queryRawUnsafe(
+      `SELECT id, user_id, COALESCE(is_achievements_public, false) AS is_achievements_public
+       FROM "alumni"
+       WHERE id = $1
+       LIMIT 1`,
+      numericAlumniId
+    );
+    const targetAlumni = alumniRows?.[0];
+    if (!targetAlumni) {
+      return res.json([]);
+    }
+    const isStaff = isStaffRequest(req);
+    const isOwner =
+      req.user?.id &&
+      targetAlumni.user_id &&
+      Number(req.user.id) === Number(targetAlumni.user_id);
+    if (!isStaff && !isOwner && !Boolean(targetAlumni.is_achievements_public)) {
+      return res.json([]);
+    }
+    const canSeePendingOwn = Boolean(isStaff || isOwner);
     const rows = await prisma.$queryRawUnsafe(
       `SELECT ach.id, ach.alumni_id, ach.title, ach.category, ach.image, ach.description, ach.date,
               ach.approval_status::text AS approval_status,
               COALESCE(ach.is_profile_only, false) AS is_profile_only,
-              a.first_name, a.last_name, a.email
+              COALESCE(ach.achievement_scope, 'INDIVIDUAL') AS achievement_scope,
+              ach.batch_label,
+              ach.posted_by_name,
+              ach.honoree_name,
+              ach.posted_by_user_id,
+              COALESCE(ach.tagged_alumni, '[]'::jsonb) AS tagged_alumni,
+              a.first_name, a.last_name, a.email,
+              EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(COALESCE(ach.tagged_alumni, '[]'::jsonb)) elem
+                WHERE (elem->>'id') ~ '^[0-9]+$'
+                  AND (elem->>'id')::int = $1
+              ) AS is_tagged_match
        FROM achievement ach
        LEFT JOIN alumni a ON a.id = ach.alumni_id
-       WHERE ach.alumni_id = $1 AND ach.approval_status = 'APPROVED'
+       WHERE (
+         (ach.alumni_id = $1 AND COALESCE(ach.is_profile_only, false) = true AND ach.approval_status = 'APPROVED')
+         OR (
+           ach.alumni_id = $1
+           AND COALESCE(ach.is_profile_only, false) = false
+           AND (ach.approval_status = 'APPROVED' OR ($2::boolean = true AND ach.approval_status = 'PENDING'))
+         )
+         OR (
+           COALESCE(ach.is_profile_only, false) = false
+           AND ach.approval_status = 'APPROVED'
+           AND EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(COALESCE(ach.tagged_alumni, '[]'::jsonb)) elem
+             WHERE (elem->>'id') ~ '^[0-9]+$'
+               AND (elem->>'id')::int = $1
+           )
+         )
+       )
        ORDER BY ach.date DESC NULLS LAST, ach.id DESC`,
-      Number(alumniId)
+      numericAlumniId,
+      canSeePendingOwn
     );
     res.json(rows.map((row) => ({
       ...mapAchievementRow(row),
       is_profile_only: Boolean(row.is_profile_only),
+      is_tagged_achievement: Boolean(row.is_tagged_match && (!row.alumni_id || Number(row.alumni_id) !== numericAlumniId || !row.is_profile_only)),
     })));
   } catch (error) {
     console.error("Error fetching achievements:", error);
@@ -181,25 +433,29 @@ router.get("/alumni/:alumniId", async (req, res) => {
 // Get a single achievement by ID
 router.get("/:id", async (req, res) => {
   try {
+    await ensureAchievementProfileOnlyColumn();
     const { id } = req.params;
-    const achievement = await prisma.achievement.findUnique({
-      where: { id: Number(id) },
-      include: {
-        alumni: {
-          select: {
-            first_name: true,
-            last_name: true,
-            email: true,
-          },
-        },
-      },
-    });
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT ach.id, ach.alumni_id, ach.title, ach.category, ach.image, ach.description, ach.date,
+              ach.approval_status::text AS approval_status,
+              COALESCE(ach.achievement_scope, 'INDIVIDUAL') AS achievement_scope,
+              ach.batch_label,
+              ach.posted_by_name,
+              ach.honoree_name,
+              ach.posted_by_user_id,
+              COALESCE(ach.tagged_alumni, '[]'::jsonb) AS tagged_alumni,
+              a.first_name, a.last_name, a.email
+       FROM achievement ach
+       LEFT JOIN alumni a ON a.id = ach.alumni_id
+       WHERE ach.id = $1`,
+      Number(id)
+    );
 
-    if (!achievement) {
+    if (!rows || rows.length === 0) {
       return res.status(404).json({ error: "Achievement not found" });
     }
 
-    res.json(achievement);
+    res.json(mapAchievementRow(rows[0]));
   } catch (error) {
     console.error("Error fetching achievement:", error);
     res.status(500).json({ error: "Failed to fetch achievement" });
@@ -244,18 +500,27 @@ router.post(
       // fields come from multipart/form-data
       const { alumni_id, title, category, description, date } = req.body;
       const isProfileOnly =
-        req.body.is_profile_only === 'true' ||
-        req.body.is_profile_only === true ||
-        String(req.body.source || '').toLowerCase() === 'profile';
+        req.body.is_profile_only !== undefined
+          ? (req.body.is_profile_only === 'true' || req.body.is_profile_only === true)
+          : String(req.body.source || '').toLowerCase() === 'profile';
 
       const rawScope = String(req.body.achievement_scope || '').trim().toUpperCase();
       const achievementScope = isProfileOnly
         ? 'INDIVIDUAL'
         : (rawScope === 'BATCH' || rawScope === 'GENERAL' ? rawScope : 'INDIVIDUAL');
       const batchLabel =
-        achievementScope === 'BATCH' && typeof req.body.batch_label === 'string'
+        typeof req.body.batch_label === 'string' && req.body.batch_label.trim()
           ? req.body.batch_label.trim()
           : null;
+      const programLabel =
+        typeof req.body.program_label === 'string' && req.body.program_label.trim()
+          ? req.body.program_label.trim()
+          : null;
+      const honoreeName =
+        typeof req.body.honoree_name === 'string' && req.body.honoree_name.trim()
+          ? req.body.honoree_name.trim()
+          : null;
+      const taggedAlumni = parseTaggedAlumni(req.body.tagged_alumni);
 
       if (!title) {
         return res.status(400).json({
@@ -330,13 +595,20 @@ router.post(
         },
       });
 
+      const postedByUserId = req.user?.id ? Number(req.user.id) : null;
+
       await prisma.$executeRawUnsafe(
-        'UPDATE "achievement" SET "approval_status" = $1::"approval_status", "is_profile_only" = $2, "achievement_scope" = $3, "batch_label" = $4, "posted_by_name" = $5 WHERE id = $6',
+        'UPDATE "achievement" SET "approval_status" = $1::"approval_status", "is_profile_only" = $2, "achievement_scope" = $3, "batch_label" = $4, "program_label" = $5, "posted_by_name" = $6, "honoree_name" = $7, "posted_by_user_id" = $8, "pending_action" = $9, "tagged_alumni" = $10::jsonb WHERE id = $11',
         approvalStatus,
         isProfileOnly,
         achievementScope,
         batchLabel,
+        programLabel,
         postedByName,
+        honoreeName,
+        postedByUserId,
+        'CREATE',
+        JSON.stringify(taggedAlumni),
         achievement.id
       );
 
@@ -346,8 +618,22 @@ router.post(
         is_profile_only: isProfileOnly,
         achievement_scope: achievementScope,
         batch_label: batchLabel,
+        program_label: programLabel,
         posted_by_name: postedByName,
+        honoree_name: honoreeName,
+        posted_by_user_id: postedByUserId,
+        pending_action: 'CREATE',
+        tagged_alumni: taggedAlumni,
       };
+
+      if (approvalStatus === 'APPROVED' && taggedAlumni.length > 0 && !isProfileOnly) {
+        await notifyTaggedAlumni(taggedAlumni, {
+          achievementId: achievement.id,
+          title: achievement.title,
+          posterName: postedByName,
+          posterUserId: postedByUserId,
+        });
+      }
 
       broadcastUpdate(approvalStatus === 'APPROVED' ? "achievement.created" : "achievement.pending", {
         achievementId: achievement.id,
@@ -408,8 +694,21 @@ router.put(
         return res.status(404).json({ error: "Achievement not found" });
       }
 
+      await ensureAchievementProfileOnlyColumn();
+      const ownerRows = await prisma.$queryRawUnsafe(
+        'SELECT posted_by_user_id, posted_by_name, honoree_name, COALESCE(is_profile_only, false) AS is_profile_only, approval_status::text AS approval_status FROM "achievement" WHERE id = $1',
+        Number(id)
+      );
+      const postedByUserId = ownerRows?.[0]?.posted_by_user_id ? Number(ownerRows[0].posted_by_user_id) : null;
+      const existingPostedByName = ownerRows?.[0]?.posted_by_name || null;
+      const existingApprovalStatus = ownerRows?.[0]?.approval_status || 'APPROVED';
+      const existingIsProfileOnly = Boolean(ownerRows?.[0]?.is_profile_only);
+      const requesterUserId = req.user?.id ? Number(req.user.id) : null;
       const authenticatedAlumniId = await getAuthenticatedAlumniId(req);
-      if (!isStaffRequest(req) && authenticatedAlumniId !== oldAchievement.alumni_id) {
+      const isOwner =
+        (requesterUserId && postedByUserId && requesterUserId === postedByUserId) ||
+        (authenticatedAlumniId && oldAchievement.alumni_id && authenticatedAlumniId === oldAchievement.alumni_id);
+      if (!isStaffRequest(req) && !isOwner) {
         return res.status(403).json({ error: "You can only update your own achievements" });
       }
 
@@ -425,17 +724,76 @@ router.put(
       const mediaFile = req.files?.find(f => f.fieldname === 'image' || f.fieldname === 'video');
       if (mediaFile) {
         updateData.image = await uploadToSupabase(mediaFile, 'achievements');
+      }
 
-        // Delete old image if exists
-        if (oldAchievement?.image) {
-          const oldImagePath = path.join(
-            __dirname,
-            "../../",
-            oldAchievement.image,
-          );
-          if (fs.existsSync(oldImagePath)) {
-            fs.unlinkSync(oldImagePath);
-          }
+      // If an alumnus edits an already-approved public achievement, stage the edit in pending_edit_payload
+      // so the live approved post stays visible and rejecting the edit simply discards the changes.
+      if (!isStaffRequest(req) && existingApprovalStatus === 'APPROVED' && !existingIsProfileOnly) {
+        const nextHonoreeName =
+          req.body.honoree_name !== undefined
+            ? (typeof req.body.honoree_name === 'string' && req.body.honoree_name.trim()
+                ? req.body.honoree_name.trim()
+                : null)
+            : (ownerRows?.[0]?.honoree_name || null);
+
+        const nextTaggedAlumni =
+          req.body.tagged_alumni !== undefined
+            ? parseTaggedAlumni(req.body.tagged_alumni)
+            : undefined;
+
+        const stagedEdit = {
+          title: updateData.title !== undefined ? updateData.title : oldAchievement.title,
+          category: updateData.category !== undefined ? updateData.category : oldAchievement.category,
+          description: updateData.description !== undefined ? updateData.description : oldAchievement.description,
+          date: updateData.date !== undefined ? (updateData.date ? updateData.date.toISOString() : null) : oldAchievement.date,
+          image: updateData.image !== undefined ? updateData.image : oldAchievement.image,
+          honoree_name: nextHonoreeName,
+          ...(nextTaggedAlumni !== undefined ? { tagged_alumni: nextTaggedAlumni } : {}),
+        };
+
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "pending_edit_payload" = $1::jsonb, "pending_action" = $2 WHERE id = $3',
+          JSON.stringify(stagedEdit),
+          'EDIT',
+          Number(id)
+        );
+
+        broadcastUpdate("achievement.pending", {
+          achievementId: Number(id),
+          alumniId: oldAchievement.alumni_id,
+          title: stagedEdit.title,
+          pendingAction: 'EDIT',
+        });
+
+        const submitterName = existingPostedByName || 'An alumni';
+        await notificationService.notifyAdminsOfPendingPost({
+          type: 'ACHIEVEMENT',
+          title: 'Updated Achievement Pending Review',
+          message: `${submitterName} edited "${stagedEdit.title}" and needs re-approval.`,
+          link: '/pending-approval?tab=achievements',
+          senderName: submitterName
+        });
+
+        return res.json({
+          ...oldAchievement,
+          honoree_name: ownerRows?.[0]?.honoree_name || null,
+          posted_by_user_id: postedByUserId,
+          posted_by_name: existingPostedByName,
+          approval_status: 'APPROVED',
+          pending_action: 'EDIT',
+          has_pending_edit: true,
+        });
+      }
+
+      // Delete old local image if replaced on immediate update
+      if (mediaFile && oldAchievement?.image && !oldAchievement.image.startsWith('http')) {
+        const oldImagePath = path.join(
+          __dirname,
+          "../../",
+          oldAchievement.image,
+        );
+        if (fs.existsSync(oldImagePath)) {
+          fs.unlinkSync(oldImagePath);
         }
       }
 
@@ -453,33 +811,110 @@ router.put(
         },
       });
 
-      if (!isStaffRequest(req)) {
+      if (req.body.honoree_name !== undefined) {
+        const nextHonoreeName =
+          typeof req.body.honoree_name === 'string' && req.body.honoree_name.trim()
+            ? req.body.honoree_name.trim()
+            : null;
         await prisma.$executeRawUnsafe(
-          'UPDATE "achievement" SET "approval_status" = $1::"approval_status" WHERE id = $2',
-          'PENDING',
+          'UPDATE "achievement" SET "honoree_name" = $1 WHERE id = $2',
+          nextHonoreeName,
           achievement.id
         );
+        achievement.honoree_name = nextHonoreeName;
+      } else {
+        achievement.honoree_name = ownerRows?.[0]?.honoree_name || null;
+      }
+      if (req.body.tagged_alumni !== undefined) {
+        const nextTaggedAlumni = parseTaggedAlumni(req.body.tagged_alumni);
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "tagged_alumni" = $1::jsonb WHERE id = $2',
+          JSON.stringify(nextTaggedAlumni),
+          achievement.id
+        );
+        achievement.tagged_alumni = nextTaggedAlumni;
+      }
+      if (req.body.batch_label !== undefined) {
+        const nextBatchLabel =
+          typeof req.body.batch_label === 'string' && req.body.batch_label.trim()
+            ? req.body.batch_label.trim()
+            : null;
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "batch_label" = $1 WHERE id = $2',
+          nextBatchLabel,
+          achievement.id
+        );
+        achievement.batch_label = nextBatchLabel;
+      }
+      if (req.body.program_label !== undefined) {
+        const nextProgramLabel =
+          typeof req.body.program_label === 'string' && req.body.program_label.trim()
+            ? req.body.program_label.trim()
+            : null;
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "program_label" = $1 WHERE id = $2',
+          nextProgramLabel,
+          achievement.id
+        );
+        achievement.program_label = nextProgramLabel;
+      }
+      achievement.posted_by_user_id = postedByUserId;
+
+      const promotingToPublic =
+        existingIsProfileOnly &&
+        (req.body.is_profile_only === 'false' || req.body.is_profile_only === false);
+
+      if (promotingToPublic) {
+        const nextStatus = isStaffRequest(req) ? 'APPROVED' : 'PENDING';
+        const submitterName = existingPostedByName
+          || (achievement.alumni
+            ? `${achievement.alumni.first_name || ''} ${achievement.alumni.last_name || ''}`.trim() || achievement.alumni.email
+            : 'An alumni');
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "is_profile_only" = false, "approval_status" = $1::"approval_status", "pending_action" = $2, "posted_by_user_id" = COALESCE("posted_by_user_id", $3), "posted_by_name" = COALESCE("posted_by_name", $4) WHERE id = $5',
+          nextStatus,
+          'CREATE',
+          requesterUserId,
+          submitterName,
+          achievement.id
+        );
+        achievement.is_profile_only = false;
+        achievement.approval_status = nextStatus;
+        achievement.pending_action = 'CREATE';
+        achievement.promoted_to_public = true;
+      } else if (!isStaffRequest(req) && !existingIsProfileOnly) {
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "approval_status" = $1::"approval_status", "pending_action" = $2 WHERE id = $3',
+          'PENDING',
+          'EDIT',
+          achievement.id
+        );
+        achievement.pending_action = 'EDIT';
       }
 
-      const finalApprovalStatus = isStaffRequest(req) ? undefined : 'PENDING';
-      const responseAchievement = finalApprovalStatus
-        ? { ...achievement, approval_status: finalApprovalStatus }
-        : achievement;
+      const isNowPending = !isStaffRequest(req) && (promotingToPublic || !existingIsProfileOnly);
+      const finalApprovalStatus = isNowPending ? 'PENDING' : 'APPROVED';
+      const responseAchievement = {
+        ...achievement,
+        approval_status: finalApprovalStatus,
+      };
 
-      broadcastUpdate(isStaffRequest(req) ? "achievement.updated" : "achievement.pending", {
+      broadcastUpdate(isNowPending ? "achievement.pending" : "achievement.updated", {
         achievementId: achievement.id,
         alumniId: achievement.alumni_id,
         title: achievement.title,
       });
 
-      if (!isStaffRequest(req)) {
+      if (isNowPending) {
         const submitterName = achievement.alumni
           ? `${achievement.alumni.first_name || ''} ${achievement.alumni.last_name || ''}`.trim() || achievement.alumni.email
           : 'An alumni';
         await notificationService.notifyAdminsOfPendingPost({
           type: 'ACHIEVEMENT',
-          title: 'Updated Achievement Pending Review',
-          message: `${submitterName} updated "${achievement.title}" and needs re-approval.`,
+          title: promotingToPublic ? 'New Pending Achievement Post' : 'Updated Achievement Pending Review',
+          message: promotingToPublic
+            ? `${submitterName} submitted "${achievement.title}" for approval.`
+            : `${submitterName} updated "${achievement.title}" and needs re-approval.`,
           link: '/pending-approval?tab=achievements',
           senderName: submitterName
         });
@@ -534,7 +969,51 @@ router.patch("/:id/approval", authenticateToken, async (req, res) => {
       return res.status(404).json({ error: "Achievement not found" });
     }
 
+    await ensureAchievementProfileOnlyColumn();
+    const metaRows = await prisma.$queryRawUnsafe(
+      'SELECT COALESCE(pending_action, \'CREATE\') AS pending_action, pending_edit_payload, COALESCE(tagged_alumni, \'[]\'::jsonb) AS tagged_alumni, posted_by_name, posted_by_user_id FROM "achievement" WHERE id = $1',
+      achievementId
+    );
+    const pendingAction = String(metaRows?.[0]?.pending_action || 'CREATE').toUpperCase();
+    const pendingEditPayload =
+      metaRows?.[0]?.pending_edit_payload && typeof metaRows[0].pending_edit_payload === 'object'
+        ? metaRows[0].pending_edit_payload
+        : null;
+    const existingTaggedAlumni = parseTaggedAlumni(metaRows?.[0]?.tagged_alumni);
+    const existingPosterName = metaRows?.[0]?.posted_by_name || null;
+    const existingPosterUserId = metaRows?.[0]?.posted_by_user_id ? Number(metaRows[0].posted_by_user_id) : null;
+
     if (status === 'REJECTED') {
+      // If this was a pending EDIT on an already-published achievement, discard the edit and keep the original post live!
+      if (pendingAction === 'EDIT' || pendingEditPayload) {
+        await prisma.$executeRawUnsafe(
+          'UPDATE "achievement" SET "pending_edit_payload" = NULL, "pending_action" = $1, "approval_status" = $2::"approval_status" WHERE id = $3',
+          'CREATE',
+          'APPROVED',
+          achievementId
+        );
+
+        broadcastUpdate("achievement.updated", {
+          achievementId,
+          alumniId: existing.alumni_id || null,
+          approvalStatus: 'APPROVED',
+          editRejected: true,
+        });
+
+        await recordActivity({
+          req,
+          action: "REJECT",
+          entityType: "achievement",
+          entityId: achievementId,
+          entityLabel: existing.title,
+          summary: `Rejected pending edit on achievement "${existing.title}" (original post kept)`,
+          details: { alumniId: existing.alumni_id || null, status, editRejected: true }
+        });
+
+        return res.json({ success: true, id: achievementId, approval_status: 'APPROVED', edit_rejected: true });
+      }
+
+      // Otherwise it's a NEW pending post — delete it
       await prisma.achievement.delete({
         where: { id: achievementId },
       });
@@ -565,11 +1044,70 @@ router.patch("/:id/approval", authenticateToken, async (req, res) => {
       return res.json({ success: true, id: achievementId, approval_status: status, deleted: true });
     }
 
+    // APPROVED
+    if (pendingEditPayload) {
+      const applyData = {};
+      if (pendingEditPayload.title !== undefined) applyData.title = pendingEditPayload.title;
+      if (pendingEditPayload.category !== undefined) applyData.category = pendingEditPayload.category;
+      if (pendingEditPayload.description !== undefined) applyData.description = pendingEditPayload.description;
+      if (pendingEditPayload.date !== undefined) {
+        applyData.date = pendingEditPayload.date ? new Date(pendingEditPayload.date) : null;
+      }
+      if (pendingEditPayload.image !== undefined) applyData.image = pendingEditPayload.image;
+
+      await prisma.achievement.update({
+        where: { id: achievementId },
+        data: applyData,
+      });
+
+      const nextTagged =
+        pendingEditPayload.tagged_alumni !== undefined
+          ? parseTaggedAlumni(pendingEditPayload.tagged_alumni)
+          : existingTaggedAlumni;
+
+      await prisma.$executeRawUnsafe(
+        'UPDATE "achievement" SET "approval_status" = $1::"approval_status", "honoree_name" = $2, "tagged_alumni" = $3::jsonb, "pending_edit_payload" = NULL, "pending_action" = $4 WHERE id = $5',
+        'APPROVED',
+        pendingEditPayload.honoree_name !== undefined ? pendingEditPayload.honoree_name : null,
+        JSON.stringify(nextTagged),
+        'CREATE',
+        achievementId
+      );
+
+      broadcastUpdate("achievement.updated", {
+        achievementId,
+        alumniId: existing.alumni_id || null,
+        approvalStatus: 'APPROVED',
+      });
+
+      await recordActivity({
+        req,
+        action: "APPROVE",
+        entityType: "achievement",
+        entityId: achievementId,
+        entityLabel: pendingEditPayload.title || existing.title,
+        summary: `Approved edited achievement "${pendingEditPayload.title || existing.title}"`,
+        details: { alumniId: existing.alumni_id || null, status, editApproved: true }
+      });
+
+      return res.json({ success: true, id: achievementId, approval_status: 'APPROVED', edit_approved: true });
+    }
+
     await prisma.$executeRawUnsafe(
-      'UPDATE "achievement" SET "approval_status" = $1::"approval_status" WHERE id = $2',
+      'UPDATE "achievement" SET "approval_status" = $1::"approval_status", "pending_edit_payload" = NULL, "pending_action" = $2 WHERE id = $3',
       status,
+      'CREATE',
       achievementId
     );
+
+    if (existingTaggedAlumni.length > 0) {
+      await notifyTaggedAlumni(existingTaggedAlumni, {
+        achievementId,
+        title: existing.title,
+        posterName: existingPosterName,
+        posterUserId: existingPosterUserId,
+      });
+    }
 
     broadcastUpdate("achievement.created", {
       achievementId,
@@ -608,8 +1146,18 @@ router.delete("/:id", authenticateToken, async (req, res) => {
       return res.status(404).json({ error: "Achievement not found" });
     }
 
+    await ensureAchievementProfileOnlyColumn();
+    const ownerRows = await prisma.$queryRawUnsafe(
+      'SELECT posted_by_user_id FROM "achievement" WHERE id = $1',
+      parseInt(id)
+    );
+    const postedByUserId = ownerRows?.[0]?.posted_by_user_id ? Number(ownerRows[0].posted_by_user_id) : null;
+    const requesterUserId = req.user?.id ? Number(req.user.id) : null;
     const authenticatedAlumniId = await getAuthenticatedAlumniId(req);
-    if (!isStaffRequest(req) && authenticatedAlumniId !== achievementToDelete.alumni_id) {
+    const isOwner =
+      (requesterUserId && postedByUserId && requesterUserId === postedByUserId) ||
+      (authenticatedAlumniId && achievementToDelete.alumni_id && authenticatedAlumniId === achievementToDelete.alumni_id);
+    if (!isStaffRequest(req) && !isOwner) {
       return res.status(403).json({ error: "You can only delete your own achievements" });
     }
 

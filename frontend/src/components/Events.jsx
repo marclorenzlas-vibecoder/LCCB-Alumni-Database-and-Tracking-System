@@ -784,7 +784,14 @@ const Events = () => {
                   <div className="overflow-hidden">
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-1 pb-1">
                       {categorizedEvents.upcoming.map((event) => (
-                        <EventCard key={event.id} event={event} isTeacher={canManageEventForCard(event)} handleEditEvent={handleEditEvent} handleDeleteEvent={handleDeleteEvent} />
+                        <EventCard
+                          key={event.id}
+                          event={event}
+                          isAdmin={isTeacher}
+                          isAlumniOwner={!isTeacher && canManageEventForCard(event)}
+                          handleEditEvent={handleEditEvent}
+                          handleDeleteEvent={handleDeleteEvent}
+                        />
                       ))}
                     </div>
                   </div>
@@ -825,7 +832,14 @@ const Events = () => {
                     <div className="overflow-hidden">
                       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-1 pb-1">
                         {categorizedEvents.current.map((event) => (
-                          <EventCard key={event.id} event={event} isTeacher={canManageEventForCard(event)} handleEditEvent={handleEditEvent} handleDeleteEvent={handleDeleteEvent} />
+                          <EventCard
+                          key={event.id}
+                          event={event}
+                          isAdmin={isTeacher}
+                          isAlumniOwner={!isTeacher && canManageEventForCard(event)}
+                          handleEditEvent={handleEditEvent}
+                          handleDeleteEvent={handleDeleteEvent}
+                        />
                         ))}
                       </div>
                     </div>
@@ -871,7 +885,13 @@ const Events = () => {
                           className={index >= 10 ? 'animate-event-reveal' : ''}
                           style={index >= 10 ? { animationDelay: `${(index % 10) * 45}ms` } : undefined}
                         >
-                          <EventCard event={event} isTeacher={canManageEventForCard(event)} handleEditEvent={handleEditEvent} handleDeleteEvent={handleDeleteEvent} />
+                          <EventCard
+                    event={event}
+                    isAdmin={isTeacher}
+                    isAlumniOwner={!isTeacher && canManageEventForCard(event)}
+                    handleEditEvent={handleEditEvent}
+                    handleDeleteEvent={handleDeleteEvent}
+                  />
                         </div>
                       ))}
                     </div>
@@ -929,7 +949,13 @@ const Events = () => {
                   className={selectedStatus === 'past' && index >= 10 ? 'animate-event-reveal' : ''}
                   style={selectedStatus === 'past' && index >= 10 ? { animationDelay: `${(index % 10) * 45}ms` } : undefined}
                 >
-                  <EventCard event={event} isTeacher={canManageEventForCard(event)} handleEditEvent={handleEditEvent} handleDeleteEvent={handleDeleteEvent} />
+                  <EventCard
+                    event={event}
+                    isAdmin={isTeacher}
+                    isAlumniOwner={!isTeacher && canManageEventForCard(event)}
+                    handleEditEvent={handleEditEvent}
+                    handleDeleteEvent={handleDeleteEvent}
+                  />
                 </div>
               ))}
             </div>
@@ -1211,10 +1237,30 @@ const Events = () => {
   );
 };
 
-const EventCard = ({ event, isTeacher, handleEditEvent, handleDeleteEvent }) => {
+const EventCard = ({ event, isAdmin, isAlumniOwner, handleEditEvent, handleDeleteEvent }) => {
   const navigate = useNavigate();
   const titleRef = React.useRef(null);
+  const menuRef = React.useRef(null);
   const [descLines, setDescLines] = React.useState(4);
+  const [showActionMenu, setShowActionMenu] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!showActionMenu) return undefined;
+    const handlePointerDown = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setShowActionMenu(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setShowActionMenu(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showActionMenu]);
 
   React.useEffect(() => {
     const el = titleRef.current;
@@ -1289,6 +1335,56 @@ const EventCard = ({ event, isTeacher, handleEditEvent, handleDeleteEvent }) => 
             </span>
           )}
         </div>
+        {isAlumniOwner && (
+          <div ref={menuRef} className="absolute right-3 top-3 z-10">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowActionMenu((prev) => !prev);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-white/90 text-gray-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-400"
+              aria-label="Event actions"
+              aria-expanded={showActionMenu}
+            >
+              <svg className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                <path d="M10 6a2 2 0 110-4 2 2 0 010 4zM10 12a2 2 0 110-4 2 2 0 010 4zM10 18a2 2 0 110-4 2 2 0 010 4z" />
+              </svg>
+            </button>
+            {showActionMenu && (
+              <div className="absolute right-0 mt-1.5 w-36 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowActionMenu(false);
+                    handleEditEvent(event);
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-sm font-medium text-gray-700 transition hover:bg-blue-50 hover:text-blue-700"
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowActionMenu(false);
+                    handleDeleteEvent(event.id);
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-sm font-medium text-red-600 transition hover:bg-red-50"
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  Delete
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-grow flex-col px-6 pb-6 pt-5">
@@ -1342,7 +1438,7 @@ const EventCard = ({ event, isTeacher, handleEditEvent, handleDeleteEvent }) => 
             >
               View Details
             </button>
-            {isTeacher && (
+            {isAdmin && (
               <>
                 <button
                   onClick={(e) => { e.stopPropagation(); handleEditEvent(event); }}

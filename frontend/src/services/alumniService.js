@@ -134,6 +134,8 @@ class AlumniService {
       is_social_links_public: pickPrivacyFlag(alumnus, 'isSocialLinksPublic', 'is_social_links_public', false),
       isSkillsPublic: pickPrivacyFlag(alumnus, 'isSkillsPublic', 'is_skills_public', false),
       is_skills_public: pickPrivacyFlag(alumnus, 'isSkillsPublic', 'is_skills_public', false),
+      isAchievementsPublic: pickPrivacyFlag(alumnus, 'isAchievementsPublic', 'is_achievements_public', false),
+      is_achievements_public: pickPrivacyFlag(alumnus, 'isAchievementsPublic', 'is_achievements_public', false),
       isVerified: parseBooleanFlag(alumnus.is_verified ?? alumnus.isVerified, false),
     };
   }

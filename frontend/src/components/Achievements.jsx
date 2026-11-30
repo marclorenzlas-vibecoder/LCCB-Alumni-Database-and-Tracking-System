@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { getImageUrl } from '../config/apiBaseUrl';
 import { toast } from 'react-toastify';
 import achievementService from '../services/achievementService';
@@ -12,6 +13,7 @@ import AchievementVideoPreview from './AchievementVideoPreview';
 import FilterMenu from './FilterMenu';
 import MobileFilterButton from './MobileFilterButton';
 import CardSkeleton from './CardSkeleton';
+import { groupSectionDefinitions } from '../config/groupSections';
 
 const STANDARD_CATEGORIES = ['Professional', 'Leadership', 'Business', 'Community Service', 'Batch Event', 'Academic', 'Affiliate'];
 
@@ -28,9 +30,58 @@ const getAchievementYear = (dateValue) => {
   return String(date.getFullYear());
 };
 
-function AchievementGridCard({ achievement, isTeacher, onEdit, handleDelete }) {
+function AchievementGridCard({ achievement, isTeacher, currentUserId, currentUserFullName, onEdit, handleDelete }) {
   const titleRef = useRef(null);
-  const [descLines, setDescLines] = useState(4);
+  const menuRef = useRef(null);
+  const [showOwnerMenu, setShowOwnerMenu] = useState(false);
+  const [showTaggedModal, setShowTaggedModal] = useState(false);
+  const isOwner =
+    !isTeacher &&
+    (
+      (Number(currentUserId) > 0 && Number(achievement.posted_by_user_id) === Number(currentUserId)) ||
+      (
+        !achievement.posted_by_user_id &&
+        currentUserFullName &&
+        String(achievement.posted_by_name || '').trim().toLowerCase() === currentUserFullName.toLowerCase()
+      )
+    );
+  const taggedList = Array.isArray(achievement.tagged_alumni) ? achievement.tagged_alumni : [];
+  const displayName =
+    achievement.honoree_name
+    || achievement.alumni_name
+    || (achievement.alumni ? `${achievement.alumni.first_name} ${achievement.alumni.last_name}` : null);
+  const visibleTaggedCount = displayName ? 1 : 2;
+  const visibleTagged = taggedList.slice(0, visibleTaggedCount);
+  const remainingTagged = taggedList.slice(visibleTaggedCount);
+  const hasAlumniName = Boolean(displayName || taggedList.length > 0);
+  const [descLines, setDescLines] = useState(hasAlumniName ? 5 : 6);
+
+  useEffect(() => {
+    if (!showTaggedModal) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') setShowTaggedModal(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [showTaggedModal]);
+
+  useEffect(() => {
+    if (!showOwnerMenu) return undefined;
+    const handlePointerDown = (event) => {
+      if (menuRef.current && !menuRef.current.contains(event.target)) {
+        setShowOwnerMenu(false);
+      }
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') setShowOwnerMenu(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showOwnerMenu]);
 
   const measureTitle = useCallback(() => {
     const el = titleRef.current;
@@ -38,8 +89,9 @@ function AchievementGridCard({ achievement, isTeacher, onEdit, handleDelete }) {
     // card-title-container: font-size 18px, line-height 1.4 → ~25.2px per line
     const lineHeight = 18 * 1.4;
     const lines = Math.round(el.scrollHeight / lineHeight);
-    setDescLines(lines <= 1 ? 5 : 4);
-  }, []);
+    const baseLines = lines <= 1 ? 5 : 4;
+    setDescLines(hasAlumniName ? baseLines : baseLines + 1);
+  }, [hasAlumniName]);
 
   useEffect(() => {
     measureTitle();
@@ -73,19 +125,153 @@ function AchievementGridCard({ achievement, isTeacher, onEdit, handleDelete }) {
             No image available
           </div>
         )}
-        <span className="absolute left-4 top-4 rounded-full bg-white/90 px-3 py-1 text-sm font-medium text-gray-700 shadow-sm backdrop-blur">
-          {achievement.date ? new Date(achievement.date).getFullYear() : 'N/A'}
-        </span>
+        <div className="absolute left-4 top-4 z-10 flex flex-wrap items-center gap-1.5 max-w-[calc(100%-4.5rem)]">
+          <span className="rounded-full bg-white/90 px-2.5 py-1 text-xs font-semibold text-gray-700 shadow-sm backdrop-blur">
+            {achievement.date ? new Date(achievement.date).getFullYear() : 'N/A'}
+          </span>
+          {(achievement.program_label || achievement.alumni?.course) && (
+            <span className="rounded-full bg-blue-600/90 px-2.5 py-1 text-xs font-semibold text-white shadow-sm backdrop-blur truncate max-w-[160px]">
+              {achievement.program_label || achievement.alumni?.course}
+            </span>
+          )}
+        </div>
+        {isOwner && (
+          <div ref={menuRef} className="absolute right-3 top-3 z-10">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowOwnerMenu((prev) => !prev);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-white/90 text-gray-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-400"
+              aria-label="Post actions"
+              aria-expanded={showOwnerMenu}
+            >
+              <svg className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                <path d="M10 6a2 2 0 110-4 2 2 0 010 4zM10 12a2 2 0 110-4 2 2 0 010 4zM10 18a2 2 0 110-4 2 2 0 010 4z" />
+              </svg>
+            </button>
+            {showOwnerMenu && (
+              <div className="absolute right-0 mt-1.5 w-36 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowOwnerMenu(false);
+                    onEdit(achievement);
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-sm font-medium text-gray-700 transition hover:bg-blue-50 hover:text-blue-700"
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowOwnerMenu(false);
+                    handleDelete(achievement.id);
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-sm font-medium text-red-600 transition hover:bg-red-50"
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  Delete
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-col flex-1 px-6 pb-6 pt-5">
-        {(achievement.posted_by_name || achievement.alumni_name || achievement.alumni || achievement.batch_label) && (
-          <p className="text-sm text-gray-600 font-semibold mb-1">
-            {achievement.posted_by_name
-              || achievement.alumni_name
-              || (achievement.alumni ? `${achievement.alumni.first_name} ${achievement.alumni.last_name}` : null)
-              || achievement.batch_label}
+        {(displayName || taggedList.length > 0) && (
+          <p className="text-sm text-gray-500 font-normal mb-1.5 leading-snug">
+            {displayName && (
+              <span className="font-semibold text-gray-900">{displayName}</span>
+            )}
+            {taggedList.length > 0 && (
+              <>
+                <span>{displayName ? ' is with ' : 'with '}</span>
+                {visibleTagged.map((person, idx) => (
+                  <React.Fragment key={person.id}>
+                    {idx > 0 && (
+                      <span>{remainingTagged.length > 0 ? ', ' : ' and '}</span>
+                    )}
+                    <span className="font-semibold text-gray-900">
+                      {person.name}
+                    </span>
+                  </React.Fragment>
+                ))}
+                {remainingTagged.length > 0 && (
+                  <>
+                    <span> and </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowTaggedModal(true);
+                      }}
+                      className="font-semibold text-gray-900 hover:underline focus:outline-none"
+                    >
+                      {remainingTagged.length} {remainingTagged.length === 1 ? 'other' : 'others'}
+                    </button>
+                  </>
+                )}
+              </>
+            )}
           </p>
+        )}
+
+        {showTaggedModal && createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setShowTaggedModal(false)}
+          >
+            <div
+              className="w-full max-w-sm overflow-hidden rounded-2xl bg-white shadow-2xl border border-gray-200"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-gray-200 px-5 py-3.5">
+                <h4 className="text-base font-bold text-gray-900">
+                  Other Tagged Alumni ({remainingTagged.length})
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setShowTaggedModal(false)}
+                  className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+                  aria-label="Close tagged list"
+                >
+                  <svg className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                    <path fillRule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clipRule="evenodd" />
+                  </svg>
+                </button>
+              </div>
+              <div className="max-h-72 overflow-y-auto divide-y divide-gray-100">
+                {remainingTagged.map((person) => (
+                  <div
+                    key={person.id}
+                    className="flex items-center gap-3 px-5 py-3"
+                  >
+                    {person.profile_image ? (
+                      <img
+                        src={person.profile_image.startsWith('http') ? person.profile_image : getImageUrl(person.profile_image)}
+                        alt={person.name}
+                        className="h-9 w-9 rounded-full object-cover border border-gray-200"
+                      />
+                    ) : (
+                      <span className="flex h-9 w-9 items-center justify-center rounded-full bg-blue-600 text-sm font-bold text-white">
+                        {String(person.name || 'A').charAt(0).toUpperCase()}
+                      </span>
+                    )}
+                    <span className="text-sm font-semibold text-gray-900">{person.name}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body
         )}
 
         {/* Title — bounding to 2-line visual footprint */}
@@ -98,11 +284,17 @@ function AchievementGridCard({ achievement, isTeacher, onEdit, handleDelete }) {
           </Link>
         </h3>
 
-        {/* Description — JS sentence-limit (4 or 5 lines based on title height) */}
+        {/* Description — aligns bottom edge across cards (5-6 lines when no name, 4-5 lines when name is shown) */}
         <div className="card-description-container">
           <p
-            className={descLines === 5 ? 'desc-clamp-5' : 'desc-clamp-4'}
-            style={{ lineHeight: 1.5, wordBreak: 'break-word' }}
+            style={{
+              display: '-webkit-box',
+              WebkitLineClamp: descLines,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+              lineHeight: 1.5,
+              wordBreak: 'break-word'
+            }}
           >
             {achievement.description || 'No description provided'}
           </p>
@@ -153,10 +345,15 @@ const Achievements = () => {
   const [editingId, setEditingId] = useState(null);
   const [alumniSearch, setAlumniSearch] = useState('');
   const [showAlumniSuggestions, setShowAlumniSuggestions] = useState(false);
+  const [tagSearch, setTagSearch] = useState('');
+  const [showTagSuggestions, setShowTagSuggestions] = useState(false);
   const [formData, setFormData] = useState({
     achievement_scope: 'INDIVIDUAL',
     alumni_id: '',
+    honoree_name: '',
+    tagged_alumni: [],
     batch_label: '',
+    program_label: '',
     title: '',
     category: '',
     description: '',
@@ -169,8 +366,16 @@ const Achievements = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [showCategoryMenu, setShowCategoryMenu] = useState(false);
   const [showYearMenu, setShowYearMenu] = useState(false);
+  const [showProgramMenu, setShowProgramMenu] = useState(false);
+  const [showBatchMenu, setShowBatchMenu] = useState(false);
+  const [showModalProgramMenu, setShowModalProgramMenu] = useState(false);
+  const [showModalBatchMenu, setShowModalBatchMenu] = useState(false);
   const categoryMenuRef = useRef(null);
   const yearMenuRef = useRef(null);
+  const programMenuRef = useRef(null);
+  const batchMenuRef = useRef(null);
+  const modalProgramMenuRef = useRef(null);
+  const modalBatchMenuRef = useRef(null);
 
   // Confirmation modal state
   const [confirmModal, setConfirmModal] = useState({
@@ -183,6 +388,9 @@ const Achievements = () => {
 
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedYear, setSelectedYear] = useState('All');
+  const [selectedProgram, setSelectedProgram] = useState('All');
+  const [selectedBatch, setSelectedBatch] = useState('All');
+  const [selectedScope, setSelectedScope] = useState('ALL');
   const [modalCategorySelect, setModalCategorySelect] = useState('');
   const [customModalCategory, setCustomModalCategory] = useState('');
 
@@ -271,8 +479,187 @@ const Achievements = () => {
     setShowYearMenu(nextIsOpen);
     if (nextIsOpen) {
       setShowCategoryMenu(false);
+      setShowProgramMenu(false);
+      setShowBatchMenu(false);
     }
   };
+
+  const setOnlyProgramMenuOpen = (valueOrUpdater) => {
+    const nextIsOpen = typeof valueOrUpdater === 'function' ? valueOrUpdater(showProgramMenu) : valueOrUpdater;
+    setShowProgramMenu(nextIsOpen);
+    if (nextIsOpen) {
+      setShowCategoryMenu(false);
+      setShowYearMenu(false);
+      setShowBatchMenu(false);
+    }
+  };
+
+  const setOnlyBatchMenuOpen = (valueOrUpdater) => {
+    const nextIsOpen = typeof valueOrUpdater === 'function' ? valueOrUpdater(showBatchMenu) : valueOrUpdater;
+    setShowBatchMenu(nextIsOpen);
+    if (nextIsOpen) {
+      setShowCategoryMenu(false);
+      setShowYearMenu(false);
+      setShowProgramMenu(false);
+    }
+  };
+
+  const alumniByIdMap = useMemo(() => {
+    const map = new Map();
+    alumniList.forEach((a) => map.set(Number(a.id), a));
+    return map;
+  }, [alumniList]);
+
+  const allProgramOptions = useMemo(() => {
+    const seen = new Set();
+    const list = [];
+    groupSectionDefinitions.forEach((sec) => {
+      (sec.items || []).forEach((item) => {
+        const val = String(item.value || '').trim();
+        if (val && !seen.has(val.toUpperCase())) {
+          seen.add(val.toUpperCase());
+          list.push(val);
+        }
+      });
+    });
+    return list;
+  }, []);
+
+  const getAchievementPrograms = useCallback((a) => {
+    const set = new Set();
+    const add = (val) => {
+      const s = String(val || '').trim();
+      if (s) set.add(s);
+    };
+    add(a.program_label);
+    add(a.alumni?.course);
+    if (a.alumni_id && alumniByIdMap.has(Number(a.alumni_id))) {
+      const al = alumniByIdMap.get(Number(a.alumni_id));
+      add(al.course || al.directory_course);
+    }
+    if (Array.isArray(a.tagged_alumni)) {
+      a.tagged_alumni.forEach((t) => {
+        const al = alumniByIdMap.get(Number(t.id));
+        if (al) add(al.course || al.directory_course);
+      });
+    }
+    return Array.from(set);
+  }, [alumniByIdMap]);
+
+  const getAchievementBatches = useCallback((a) => {
+    const set = new Set();
+    const add = (val) => {
+      if (val === null || val === undefined) return;
+      const str = String(val).trim();
+      const match = str.match(/(\d{4})/);
+      if (match) set.add(match[1]);
+    };
+    add(a.batch_label);
+    add(a.alumni?.batch);
+    if (a.alumni_id && alumniByIdMap.has(Number(a.alumni_id))) {
+      const al = alumniByIdMap.get(Number(a.alumni_id));
+      add(al.batch || al.directory_batch);
+    }
+    if (Array.isArray(a.tagged_alumni)) {
+      a.tagged_alumni.forEach((t) => {
+        const al = alumniByIdMap.get(Number(t.id));
+        if (al) add(al.batch || al.directory_batch);
+      });
+    }
+    const titleBatchMatch = String(a.title || '').match(/\bbatch\s+(\d{4})\b/i);
+    if (titleBatchMatch) set.add(titleBatchMatch[1]);
+    return Array.from(set);
+  }, [alumniByIdMap]);
+
+  const modalProgramMenuSections = useMemo(() => {
+    return [
+      {
+        key: 'all-general',
+        title: '',
+        items: [{ value: '', label: 'All / General' }],
+      },
+      ...groupSectionDefinitions.map((section) => ({
+        key: `modal-${section.key}`,
+        title: section.title,
+        gridClassName: section.gridClassName || 'grid gap-2 sm:grid-cols-2',
+        items: (section.items || []).map((item) => ({
+          value: item.value,
+          label: item.label,
+        })),
+      })),
+    ];
+  }, []);
+
+  const programMenuSections = useMemo(() => {
+    return [
+      {
+        key: 'all-programs',
+        title: '',
+        items: [{ value: 'All', label: 'All Programs' }],
+      },
+      ...groupSectionDefinitions.map((section) => ({
+        key: section.key,
+        title: section.title,
+        gridClassName: section.gridClassName || 'grid gap-2 sm:grid-cols-2',
+        items: (section.items || []).map((item) => ({
+          value: item.value,
+          label: item.label,
+        })),
+      })),
+    ];
+  }, []);
+
+  const allBatchOptions = useMemo(() => {
+    const batchSet = new Set();
+    const addYear = (val) => {
+      if (val === null || val === undefined) return;
+      const m = String(val).match(/(\d{4})/);
+      if (m) batchSet.add(m[1]);
+    };
+    alumniList.forEach((a) => {
+      addYear(a.batch || a.directory_batch);
+      if (Array.isArray(a.directory_batches)) a.directory_batches.forEach(addYear);
+      if (Array.isArray(a.educationHistory)) a.educationHistory.forEach((e) => addYear(e.batch));
+    });
+    achievements.forEach((a) => getAchievementBatches(a).forEach(addYear));
+    const currentYr = new Date().getFullYear();
+    for (let y = currentYr; y >= currentYr - 15; y -= 1) {
+      batchSet.add(String(y));
+    }
+    return Array.from(batchSet).sort((a, b) => Number(b) - Number(a));
+  }, [alumniList, achievements, getAchievementBatches]);
+
+  const batchMenuSections = useMemo(() => {
+    return [
+      {
+        key: 'all-batches',
+        title: '',
+        items: [{ value: 'All', label: 'All Batches' }],
+      },
+      {
+        key: 'batches-list',
+        title: 'Batches',
+        gridClassName: 'grid grid-cols-2 gap-1.5',
+        items: allBatchOptions.map((b) => ({ value: b, label: `Batch ${b}` })),
+      },
+    ];
+  }, [allBatchOptions]);
+
+  const modalBatchMenuSections = useMemo(() => {
+    return [
+      {
+        key: 'modal-all-batches',
+        title: '',
+        items: [{ value: '', label: 'All / General' }],
+      },
+      {
+        key: 'modal-batches-list',
+        title: 'Batches',
+        gridClassName: 'grid grid-cols-2 gap-1.5',
+        items: allBatchOptions.map((b) => ({ value: b, label: `Batch ${b}` })),
+      },
+    ];
+  }, [allBatchOptions]);
 
   // Fetch all achievements on component mount
   useEffect(() => {
@@ -298,15 +685,23 @@ const Achievements = () => {
   }, []);
 
   useEffect(() => {
-    if (!showCategoryMenu && !showYearMenu) return undefined;
+    if (!showCategoryMenu && !showYearMenu && !showProgramMenu && !showBatchMenu && !showModalProgramMenu && !showModalBatchMenu) return undefined;
 
     const handlePointerDown = (event) => {
       const clickInsideCategory = categoryMenuRef.current && categoryMenuRef.current.contains(event.target);
       const clickInsideYear = yearMenuRef.current && yearMenuRef.current.contains(event.target);
+      const clickInsideProgram = programMenuRef.current && programMenuRef.current.contains(event.target);
+      const clickInsideBatch = batchMenuRef.current && batchMenuRef.current.contains(event.target);
+      const clickInsideModalProgram = modalProgramMenuRef.current && modalProgramMenuRef.current.contains(event.target);
+      const clickInsideModalBatch = modalBatchMenuRef.current && modalBatchMenuRef.current.contains(event.target);
 
-      if (!clickInsideCategory && !clickInsideYear) {
+      if (!clickInsideCategory && !clickInsideYear && !clickInsideProgram && !clickInsideBatch && !clickInsideModalProgram && !clickInsideModalBatch) {
         setShowCategoryMenu(false);
         setShowYearMenu(false);
+        setShowProgramMenu(false);
+        setShowBatchMenu(false);
+        setShowModalProgramMenu(false);
+        setShowModalBatchMenu(false);
       }
     };
 
@@ -314,6 +709,10 @@ const Achievements = () => {
       if (event.key === 'Escape') {
         setShowCategoryMenu(false);
         setShowYearMenu(false);
+        setShowProgramMenu(false);
+        setShowBatchMenu(false);
+        setShowModalProgramMenu(false);
+        setShowModalBatchMenu(false);
       }
     };
 
@@ -324,7 +723,7 @@ const Achievements = () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [showCategoryMenu, showYearMenu]);
+  }, [showCategoryMenu, showYearMenu, showProgramMenu, showBatchMenu, showModalProgramMenu, showModalBatchMenu]);
 
   const fetchAllAchievements = async () => {
     try {
@@ -385,6 +784,51 @@ const Achievements = () => {
     setShowAlumniSuggestions(false);
   };
 
+  const tagSuggestions = useMemo(() => {
+    const query = tagSearch.trim().toLowerCase();
+    if (!query) return [];
+    const taggedIds = new Set((formData.tagged_alumni || []).map((t) => Number(t.id)));
+    return alumniList
+      .filter((a) => !taggedIds.has(Number(a.id)))
+      .filter((a) => {
+        const name = getAlumniName(a).toLowerCase();
+        const course = String(a.course || a.directory_course || '').toLowerCase();
+        const batch = String(a.batch || a.directory_batch || '').toLowerCase();
+        return name.includes(query) || course.includes(query) || batch.includes(query);
+      })
+      .slice(0, 8);
+  }, [alumniList, tagSearch, formData.tagged_alumni]);
+
+  const handleAddTaggedAlumni = (alumnus) => {
+    const id = Number(alumnus.id);
+    const name = getAlumniName(alumnus);
+    if (!id || !name) return;
+    setFormData((prev) => {
+      const existing = Array.isArray(prev.tagged_alumni) ? prev.tagged_alumni : [];
+      if (existing.some((t) => Number(t.id) === id)) return prev;
+      return {
+        ...prev,
+        tagged_alumni: [
+          ...existing,
+          {
+            id,
+            name,
+            profile_image: alumnus.profile_image || alumnus.profileImage || null
+          }
+        ]
+      };
+    });
+    setTagSearch('');
+    setShowTagSuggestions(false);
+  };
+
+  const handleRemoveTaggedAlumni = (alumniId) => {
+    setFormData((prev) => ({
+      ...prev,
+      tagged_alumni: (prev.tagged_alumni || []).filter((t) => Number(t.id) !== Number(alumniId))
+    }));
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!formData.title.trim()) {
@@ -400,10 +844,17 @@ const Achievements = () => {
         : formData.category;
 
       let payload;
+      const taggedToSave = Array.isArray(formData.tagged_alumni) ? formData.tagged_alumni : [];
       if (formData.image || formData.video) {
         const fd = new FormData();
         fd.append('achievement_scope', 'GENERAL');
         fd.append('title', formData.title);
+        if (formData.honoree_name && formData.honoree_name.trim()) {
+          fd.append('honoree_name', formData.honoree_name.trim());
+        }
+        fd.append('tagged_alumni', JSON.stringify(taggedToSave));
+        fd.append('batch_label', formData.batch_label ? formData.batch_label.trim() : '');
+        fd.append('program_label', formData.program_label ? formData.program_label.trim() : '');
         fd.append('category', categoryToSave);
         if (formData.description) fd.append('description', formData.description);
         if (formData.date) fd.append('date', formData.date);
@@ -414,6 +865,10 @@ const Achievements = () => {
         payload = {
           achievement_scope: 'GENERAL',
           title: formData.title,
+          honoree_name: formData.honoree_name ? formData.honoree_name.trim() : '',
+          tagged_alumni: taggedToSave,
+          batch_label: formData.batch_label ? formData.batch_label.trim() : '',
+          program_label: formData.program_label ? formData.program_label.trim() : '',
           category: categoryToSave,
           description: formData.description,
           date: formData.date
@@ -423,7 +878,9 @@ const Achievements = () => {
       if (editingId) {
         // Update existing achievement
         const updated = await achievementService.updateAchievement(editingId, payload);
-        if (updated?.approval_status === 'PENDING' && !isTeacher) {
+        if (updated?.has_pending_edit && !isTeacher) {
+          toast.info('Edit submitted for admin approval. The original post will stay live until approved.');
+        } else if (updated?.approval_status === 'PENDING' && !isTeacher) {
           setAchievements(prev => prev.filter(a => a.id !== editingId));
           toast.info('Achievement updated and submitted for admin approval.');
         } else {
@@ -445,11 +902,15 @@ const Achievements = () => {
       setEditingId(null);
       setAlumniSearch('');
       setShowAlumniSuggestions(false);
+      setTagSearch('');
+      setShowTagSuggestions(false);
       setModalCategorySelect('');
       setCustomModalCategory('');
       setFormData({
         achievement_scope: 'INDIVIDUAL',
         alumni_id: '',
+        honoree_name: '',
+        tagged_alumni: [],
         batch_label: '',
         title: '',
         category: '',
@@ -479,10 +940,15 @@ const Achievements = () => {
       setModalCategorySelect('');
       setCustomModalCategory('');
     }
+    setTagSearch('');
+    setShowTagSuggestions(false);
     setFormData({
       achievement_scope: achievement.achievement_scope || (achievement.alumni_id ? 'INDIVIDUAL' : achievement.batch_label ? 'BATCH' : 'GENERAL'),
       alumni_id: achievement.alumni_id || '',
+      honoree_name: achievement.honoree_name || '',
+      tagged_alumni: Array.isArray(achievement.tagged_alumni) ? achievement.tagged_alumni : [],
       batch_label: achievement.batch_label || '',
+      program_label: achievement.program_label || '',
       title: achievement.title || '',
       category: cat,
       description: achievement.description || '',
@@ -517,10 +983,34 @@ const Achievements = () => {
     });
   };
 
+  const isGroupAchievement = useCallback((a) => {
+    if (Array.isArray(a.tagged_alumni) && a.tagged_alumni.length > 0) return true;
+    if (String(a.achievement_scope || '').toUpperCase() === 'BATCH') return true;
+    const hasIndividualName = Boolean(
+      a.honoree_name ||
+      a.alumni_name ||
+      (a.alumni && (a.alumni.first_name || a.alumni.last_name))
+    );
+    if (!hasIndividualName && (a.batch_label || /\bbatch\s+\d{4}\b/i.test(a.title || ''))) return true;
+    return false;
+  }, []);
+
   const filteredAchievements = useMemo(() => {
     let result = selectedCategory === 'All'
       ? achievements
       : achievements.filter(a => (a.category || '').trim().toLowerCase() === selectedCategory.trim().toLowerCase());
+
+    if (selectedScope === 'GROUP') {
+      result = result.filter(a => isGroupAchievement(a));
+    } else if (selectedScope === 'INDIVIDUAL') {
+      result = result.filter(a => !isGroupAchievement(a));
+    }
+
+    if (selectedProgram !== 'All') {
+      result = result.filter(a =>
+        getAchievementPrograms(a).some(p => p.toLowerCase() === selectedProgram.toLowerCase())
+      );
+    }
 
     if (selectedYear !== 'All') {
       result = result.filter(a => getAchievementYear(a.date) === selectedYear);
@@ -529,20 +1019,27 @@ const Achievements = () => {
     const q = searchTerm.trim().toLowerCase();
     if (q) {
       result = result.filter(a => {
-        const alumniName = a.posted_by_name || a.alumni_name || (a.alumni ? `${a.alumni.first_name} ${a.alumni.last_name}` : '');
-        return [a.title, a.category, a.description, alumniName, a.batch_label]
+        const alumniName = a.honoree_name || a.alumni_name || (a.alumni ? `${a.alumni.first_name} ${a.alumni.last_name}` : '');
+        return [a.title, a.category, a.description, alumniName, a.batch_label, a.program_label]
           .map(v => String(v || '').toLowerCase())
           .some(v => v.includes(q));
       });
     }
 
     return result;
-  }, [achievements, selectedCategory, selectedYear, searchTerm]);
+  }, [achievements, selectedCategory, selectedScope, selectedProgram, selectedYear, searchTerm, getAchievementPrograms, isGroupAchievement]);
+
+  const hasActiveFilters = selectedYear !== 'All' || selectedProgram !== 'All' || selectedScope !== 'ALL';
 
   const clearFilters = () => {
     setSelectedCategory('All');
+    setSelectedScope('ALL');
+    setSelectedProgram('All');
+    setSelectedBatch('All');
     setSelectedYear('All');
     setShowCategoryMenu(false);
+    setShowProgramMenu(false);
+    setShowBatchMenu(false);
     setShowYearMenu(false);
   };
 
@@ -583,11 +1080,15 @@ const Achievements = () => {
                 setEditingId(null);
                 setAlumniSearch(ownAlumniName);
                 setShowAlumniSuggestions(false);
+                setTagSearch('');
+                setShowTagSuggestions(false);
                 setModalCategorySelect('');
                 setCustomModalCategory('');
                 setFormData({
                   achievement_scope: 'INDIVIDUAL',
                   alumni_id: ownAlumniId,
+                  honoree_name: '',
+                  tagged_alumni: [],
                   batch_label: '',
                   title: '',
                   category: '',
@@ -641,7 +1142,37 @@ const Achievements = () => {
               )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="hidden md:block">
+                <FilterMenu
+                  menuRef={programMenuRef}
+                  isOpen={showProgramMenu}
+                  setIsOpen={setOnlyProgramMenuOpen}
+                  buttonLabel="Program"
+                  selectedLabel={selectedProgram === 'All' ? 'All Programs' : selectedProgram}
+                  selectedValue={selectedProgram}
+                  icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                  sections={programMenuSections}
+                  onSelect={(value) => {
+                    setSelectedProgram(value);
+                    setShowProgramMenu(false);
+                  }}
+                  panelTitle="Programs"
+                  menuWidthClass="w-48 sm:w-56"
+                  panelWidthClass="w-80 sm:w-96"
+                  alignClass="right-0"
+                />
+              </div>
+              <MobileFilterButton
+                buttonLabel="Program"
+                selectedLabel={selectedProgram === 'All' ? 'All Programs' : selectedProgram}
+                selectedValue={selectedProgram}
+                icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                sections={programMenuSections}
+                onSelect={(value) => setSelectedProgram(value)}
+                panelTitle="Programs"
+              />
+
               <div className="hidden md:block">
                 <FilterMenu
                   menuRef={yearMenuRef}
@@ -671,7 +1202,7 @@ const Achievements = () => {
                 panelTitle="Years"
               />
 
-              {selectedYear !== 'All' && (
+              {hasActiveFilters && (
                 <button
                   type="button"
                   onClick={clearFilters}
@@ -684,8 +1215,33 @@ const Achievements = () => {
           </div>
         </div>
 
-        <div className="mb-8 text-sm text-gray-600">
-          Showing {filteredAchievements.length} of {achievements.length} achievements
+        <div className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-sm text-gray-600">
+            Showing {filteredAchievements.length} of {achievements.length} achievements
+          </div>
+          <div className="inline-flex w-fit items-center rounded-xl border border-gray-200 bg-white p-1 shadow-sm">
+            {[
+              { value: 'ALL', label: 'All' },
+              { value: 'INDIVIDUAL', label: 'Individual' },
+              { value: 'GROUP', label: 'Group' },
+            ].map((tab) => {
+              const active = selectedScope === tab.value;
+              return (
+                <button
+                  key={tab.value}
+                  type="button"
+                  onClick={() => setSelectedScope(tab.value)}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Achievements Grid */}
@@ -702,6 +1258,8 @@ const Achievements = () => {
                 key={achievement.id}
                 achievement={achievement}
                 isTeacher={isTeacher}
+                currentUserId={currentUser?.id}
+                currentUserFullName={currentUser?.alumni ? getAlumniName(currentUser.alumni) : (currentUser?.username || '')}
                 onEdit={handleEdit}
                 handleDelete={handleDelete}
               />
@@ -739,6 +1297,111 @@ const Achievements = () => {
                     </div>
                     <div className="sm:col-span-2">
                       <label className="block text-sm font-medium text-gray-700 mb-1">
+                        Alumni Name <span className="text-gray-400 font-normal">(Optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        name="honoree_name"
+                        value={formData.honoree_name}
+                        onChange={handleInputChange}
+                        className="app-input"
+                        placeholder="Fill in for a personal achievement, or leave blank for a group/batch achievement"
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-sm font-medium text-gray-700 mb-1">
+                        Tag Alumni <span className="text-gray-400 font-normal">(Optional — like tagging friends on a group post)</span>
+                      </label>
+                      {Array.isArray(formData.tagged_alumni) && formData.tagged_alumni.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-2">
+                          {formData.tagged_alumni.map((tagged) => (
+                            <span
+                              key={tagged.id}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                            >
+                              {tagged.profile_image ? (
+                                <img
+                                  src={tagged.profile_image.startsWith('http') ? tagged.profile_image : getImageUrl(tagged.profile_image)}
+                                  alt={tagged.name}
+                                  className="h-4 w-4 rounded-full object-cover"
+                                />
+                              ) : (
+                                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-blue-600 text-[9px] font-bold text-white">
+                                  {tagged.name.charAt(0).toUpperCase()}
+                                </span>
+                              )}
+                              <span>{tagged.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveTaggedAlumni(tagged.id)}
+                                className="ml-0.5 rounded-full text-blue-500 hover:text-blue-900 focus:outline-none"
+                                aria-label={`Remove ${tagged.name}`}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={tagSearch}
+                          onChange={(e) => {
+                            setTagSearch(e.target.value);
+                            setShowTagSuggestions(true);
+                          }}
+                          onFocus={() => setShowTagSuggestions(true)}
+                          onBlur={() => setTimeout(() => setShowTagSuggestions(false), 150)}
+                          className="app-input"
+                          placeholder="Search alumni by name, program, or batch to tag..."
+                          autoComplete="off"
+                        />
+                        {showTagSuggestions && tagSearch.trim().length > 0 && (
+                          <div className="absolute z-20 mt-1 max-h-52 w-full overflow-y-auto rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
+                            {tagSuggestions.length > 0 ? (
+                              tagSuggestions.map((alumnus) => {
+                                const name = getAlumniName(alumnus);
+                                const img = alumnus.profile_image || alumnus.profileImage;
+                                const meta = [alumnus.course || alumnus.directory_course, alumnus.batch || alumnus.directory_batch ? `Batch ${alumnus.batch || alumnus.directory_batch}` : null]
+                                  .filter(Boolean)
+                                  .join(' · ');
+                                return (
+                                  <button
+                                    key={alumnus.id}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => handleAddTaggedAlumni(alumnus)}
+                                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-gray-800 transition hover:bg-blue-50"
+                                  >
+                                    {img ? (
+                                      <img
+                                        src={img.startsWith('http') ? img : getImageUrl(img)}
+                                        alt={name}
+                                        className="h-7 w-7 shrink-0 rounded-full object-cover"
+                                      />
+                                    ) : (
+                                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white">
+                                        {name.charAt(0).toUpperCase()}
+                                      </span>
+                                    )}
+                                    <div className="min-w-0 flex-1">
+                                      <p className="truncate font-medium text-gray-900">{name}</p>
+                                      {meta && <p className="truncate text-xs text-gray-500">{meta}</p>}
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            ) : (
+                              <p className="px-3 py-2 text-xs text-gray-500">No matching alumni found</p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-sm font-medium text-gray-700 mb-1">
                         Description
                       </label>
                       <textarea
@@ -760,6 +1423,29 @@ const Achievements = () => {
                         value={formData.date}
                         onChange={handleInputChange}
                         className="app-input"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">
+                        Program (Optional)
+                      </label>
+                      <FilterMenu
+                        menuRef={modalProgramMenuRef}
+                        isOpen={showModalProgramMenu}
+                        setIsOpen={setShowModalProgramMenu}
+                        buttonLabel="Program"
+                        selectedLabel={formData.program_label || 'All / General'}
+                        selectedValue={formData.program_label || ''}
+                        icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
+                        sections={modalProgramMenuSections}
+                        onSelect={(value) => {
+                          setFormData((prev) => ({ ...prev, program_label: value }));
+                          setShowModalProgramMenu(false);
+                        }}
+                        panelTitle="Select Program"
+                        menuWidthClass="w-full"
+                        panelWidthClass="w-80 sm:w-96"
+                        alignClass="right-0"
                       />
                     </div>
                     <div className="sm:col-span-2">

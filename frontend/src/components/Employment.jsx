@@ -9,6 +9,7 @@ import UserLayout from './UserLayout';
 import AlumniChatPanel from './AlumniChatPanel';
 import { toast } from 'react-toastify';
 import { API_BASE_URL, IMAGE_BASE_URL } from '../config/apiBaseUrl';
+import { groupSectionDefinitions } from '../config/groupSections';
 
 const initialJobForm = {
   alumni_id: '',
@@ -16,10 +17,34 @@ const initialJobForm = {
   job_title: '',
   location: '',
   department: '',
+  target_programs: [],
   type: '',
   application_url: '',
   application_deadline: '',
   description: ''
+};
+
+const getJobDeadlineStatus = (deadline) => {
+  if (!deadline) {
+    return {
+      isClosed: false,
+      label: 'Open',
+      badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    };
+  }
+  const parsed = new Date(deadline);
+  if (Number.isNaN(parsed.getTime())) {
+    return {
+      isClosed: false,
+      label: 'Open',
+      badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    };
+  }
+  const endOfDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 23, 59, 59, 999);
+  const isClosed = Date.now() > endOfDay.getTime();
+  return isClosed
+    ? { isClosed: true, label: 'Closed', badgeClass: 'bg-rose-50 text-rose-700 border-rose-200' }
+    : { isClosed: false, label: 'Open', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
 };
 
 const cleanClientText = (raw) => {
@@ -77,11 +102,13 @@ const cleanClientText = (raw) => {
     'Additional Information'
   ];
 
-  for (const h of headers) {
-    const escaped = h.replace(/([:*?+()])/g, '\\$1');
-    const regex = new RegExp('(?:\\*{0,2})\\b(' + escaped + '):?(?:\\*{0,2})', 'gi');
-    text = text.replace(regex, '\n\n**$1:**\n\n');
-  }
+  const headerPattern = headers
+    .slice()
+    .sort((a, b) => b.length - a.length)
+    .map((h) => h.replace(/([:*?+()])/g, '\\$1'))
+    .join('|');
+  const headerRegex = new RegExp('(?:\\*{0,2})\\b(' + headerPattern + '):?(?:\\*{0,2})', 'gi');
+  text = text.replace(headerRegex, '\n\n**$1:**\n\n');
 
   // 5. Fix glued sentences: period/question/exclamation followed immediately by capital letter
   text = text.replace(/([a-z0-9][.!?])([A-Z][a-z])/g, '$1\n\n$2');
@@ -95,7 +122,7 @@ const cleanClientText = (raw) => {
   let isUnderListHeader = false;
 
   for (const sec of rawSections) {
-    if (/^\*\*(?:Responsibilities|Qualifications|Basic Qualifications|Preferred Qualifications|Requirements|Skills|Benefits):?\*\*/i.test(sec)) {
+    if (/^\*\*(?:Key Responsibilities|Responsibilities|Qualifications|Basic Qualifications|Preferred Qualifications|Minimum Qualifications|Requirements|Skills|Benefits):?\*\*/i.test(sec)) {
       isUnderListHeader = true;
       formattedSections.push(sec);
       continue;
@@ -164,8 +191,7 @@ const renderFormattedDescription = (rawText) => {
         if (isHeading) {
           return (
             <div key={pIdx} className="pt-3">
-              <h4 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-200 pb-2.5 flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-600 inline-block shadow-sm"></span>
+              <h4 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-200 pb-2.5">
                 {cleanHeadingText || para}
               </h4>
             </div>
@@ -355,15 +381,20 @@ const Employment = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedLocations, setSelectedLocations] = useState([]);
   const [selectedDepartments, setSelectedDepartments] = useState([]);
+  const [selectedStatus, setSelectedStatus] = useState('All');
   const [modalDepartmentSelect, setModalDepartmentSelect] = useState('');
   const [customModalDepartment, setCustomModalDepartment] = useState('');
   const [selectedWorkTypes, setSelectedWorkTypes] = useState([]);
   const [showLocationMenu, setShowLocationMenu] = useState(false);
   const [showDepartmentMenu, setShowDepartmentMenu] = useState(false);
   const [showWorkTypeMenu, setShowWorkTypeMenu] = useState(false);
+  const [showStatusMenu, setShowStatusMenu] = useState(false);
+  const [showModalProgramMenu, setShowModalProgramMenu] = useState(false);
   const locationMenuRef = useRef(null);
   const departmentMenuRef = useRef(null);
   const workTypeMenuRef = useRef(null);
+  const statusMenuRef = useRef(null);
+  const modalProgramMenuRef = useRef(null);
 
   const fieldClass = 'mt-1 block w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-blue-300 focus:ring-4 focus:ring-blue-100';
   const selectFieldClass = 'app-select';
@@ -383,17 +414,21 @@ const Employment = () => {
 
   // Close filter menus on outside click / Escape
   useEffect(() => {
-    if (!showLocationMenu && !showDepartmentMenu && !showWorkTypeMenu) return undefined;
+    if (!showLocationMenu && !showDepartmentMenu && !showWorkTypeMenu && !showStatusMenu && !showModalProgramMenu) return undefined;
     const handlePointerDown = (event) => {
       if (locationMenuRef.current && !locationMenuRef.current.contains(event.target)) setShowLocationMenu(false);
       if (departmentMenuRef.current && !departmentMenuRef.current.contains(event.target)) setShowDepartmentMenu(false);
       if (workTypeMenuRef.current && !workTypeMenuRef.current.contains(event.target)) setShowWorkTypeMenu(false);
+      if (statusMenuRef.current && !statusMenuRef.current.contains(event.target)) setShowStatusMenu(false);
+      if (modalProgramMenuRef.current && !modalProgramMenuRef.current.contains(event.target)) setShowModalProgramMenu(false);
     };
     const handleEscape = (event) => {
       if (event.key === 'Escape') {
         setShowLocationMenu(false);
         setShowDepartmentMenu(false);
         setShowWorkTypeMenu(false);
+        setShowStatusMenu(false);
+        setShowModalProgramMenu(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -402,25 +437,43 @@ const Employment = () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [showLocationMenu, showDepartmentMenu, showWorkTypeMenu]);
+  }, [showLocationMenu, showDepartmentMenu, showWorkTypeMenu, showStatusMenu, showModalProgramMenu]);
 
   const standardDepartments = ['Technology', 'Marketing', 'Analytics', 'Finance', 'Education'];
-  const departments = Array.from(
-    new Set([
-      ...standardDepartments,
-      ...postedJobs.map((j) => (j.department || '').trim()).filter(Boolean)
-    ])
-  );
+  const programFilterSections = [
+    {
+      key: 'all-programs-tag',
+      title: 'General',
+      items: [{ value: 'All Programs', label: 'All Programs' }],
+    },
+    ...groupSectionDefinitions.map((sec) => ({
+      key: sec.key,
+      title: sec.title,
+      gridClassName: sec.gridClassName || 'grid gap-2 sm:grid-cols-2',
+      items: (sec.items || []).map((item) => ({ value: item.value, label: item.label })),
+    })),
+  ];
   const workTypes = ['Full-time', 'Part-time', 'Contract', 'Remote'];
+  const statusSections = [
+    {
+      key: 'status',
+      title: '',
+      items: [
+        { value: 'All', label: 'All Status' },
+        { value: 'Open', label: 'Open' },
+        { value: 'Closed', label: 'Closed' },
+      ],
+    },
+  ];
   const uniqueLocations = [...new Set(postedJobs.map(j => j.location).filter(Boolean))];
   const locationSections = [{ key: 'locations', title: '', items: uniqueLocations.map(l => ({ value: l, label: l })) }];
-  const departmentSections = [{ key: 'departments', title: '', items: departments.map(d => ({ value: d, label: d })) }];
   const workTypeSections = [{ key: 'worktypes', title: '', items: workTypes.map(w => ({ value: w, label: w })) }];
 
   const selectedLocationLabel = selectedLocations.length > 0 ? `${selectedLocations.length} selected` : 'Location';
-  const selectedDepartmentLabel = selectedDepartments.length > 0 ? `${selectedDepartments.length} selected` : 'Department';
+  const selectedDepartmentLabel = selectedDepartments.length > 0 ? selectedDepartments[0] : 'Target Programs';
   const selectedWorkTypeLabel = selectedWorkTypes.length > 0 ? `${selectedWorkTypes.length} selected` : 'Work type';
-  const activeFilterCount = selectedLocations.length + selectedDepartments.length + selectedWorkTypes.length;
+  const selectedStatusLabel = selectedStatus === 'All' ? 'Status' : selectedStatus;
+  const activeFilterCount = selectedLocations.length + selectedDepartments.length + selectedWorkTypes.length + (selectedStatus !== 'All' ? 1 : 0);
 
   const fetchAlumniList = async () => {
     try {
@@ -491,9 +544,24 @@ const Employment = () => {
         return;
       }
 
-      const departmentToSave = modalDepartmentSelect === 'Other'
-        ? customModalDepartment.trim()
-        : formData.department;
+      const targetProgramsToSave = Array.isArray(formData.target_programs)
+        ? formData.target_programs.filter(Boolean)
+        : [];
+      if (!formData.location || !formData.location.trim()) {
+        setError('Please enter the company address or location.');
+        setLoading(false);
+        return;
+      }
+      if (!formData.application_deadline) {
+        setError('Please select an application deadline.');
+        setLoading(false);
+        return;
+      }
+      if (targetProgramsToSave.length === 0) {
+        setError('Please select at least one target program or course.');
+        setLoading(false);
+        return;
+      }
 
       // Prepare external job directory data for job_posting table
       const jobData = {
@@ -502,14 +570,15 @@ const Employment = () => {
           : (isTeacher ? null : currentAlumniId || null),
         job_title: formData.job_title,
         company: formData.company,
-        location: formData.location,
-        department: departmentToSave || null,
+        location: formData.location.trim(),
+        department: targetProgramsToSave.join(', '),
+        target_programs: targetProgramsToSave,
         job_type: formData.type,
         requirements: null,
         benefits: null,
         description: formData.description || null,
         application_url: applicationUrl,
-        application_deadline: formData.application_deadline || null
+        application_deadline: formData.application_deadline
       };
 
       if (editingId) {
@@ -660,6 +729,9 @@ const Employment = () => {
       job_title: job.job_title || '',
       location: job.location || '',
       department: job.department || '',
+      target_programs: Array.isArray(job.target_programs) && job.target_programs.length > 0
+        ? job.target_programs
+        : [],
       type: job.job_type || '',
       application_url: job.application_url || '',
       application_deadline: job.application_deadline
@@ -715,14 +787,39 @@ const Employment = () => {
   };
 
   const filteredJobs = postedJobs
-    .filter(job => selectedDepartments.length === 0 || selectedDepartments.includes(job.department))
+    .filter((job) => {
+      if (selectedDepartments.length === 0) return true;
+      const progs = Array.isArray(job.target_programs) ? job.target_programs : [];
+      if (progs.some((p) => String(p).toLowerCase() === 'all programs')) return true;
+      return selectedDepartments.some((sel) =>
+        progs.some((p) => String(p).toLowerCase() === String(sel).toLowerCase()) ||
+        (job.department && String(job.department).toLowerCase().includes(String(sel).toLowerCase()))
+      );
+    })
+    .filter((job) => {
+      if (selectedStatus === 'All') return true;
+      const status = getJobDeadlineStatus(job.application_deadline);
+      return selectedStatus === 'Closed' ? status.isClosed : !status.isClosed;
+    })
     .filter(job => selectedWorkTypes.length === 0 || selectedWorkTypes.includes(job.job_type))
     .filter(job => selectedLocations.length === 0 || selectedLocations.includes(job.location))
-    .filter(job => 
-      (job.job_title && job.job_title.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (job.company && job.company.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (job.description && job.description.toLowerCase().includes(searchTerm.toLowerCase()))
-    );
+    .filter((job) => {
+      const q = searchTerm.trim().toLowerCase();
+      if (!q) return true;
+      const progsText = Array.isArray(job.target_programs) ? job.target_programs.join(' ').toLowerCase() : '';
+      return (
+        (job.job_title && job.job_title.toLowerCase().includes(q)) ||
+        (job.company && job.company.toLowerCase().includes(q)) ||
+        (job.location && job.location.toLowerCase().includes(q)) ||
+        (job.description && job.description.toLowerCase().includes(q)) ||
+        progsText.includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const timeDiff = new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return Number(b.id || 0) - Number(a.id || 0);
+    });
 
   return (
     <UserLayout>
@@ -856,33 +953,59 @@ const Employment = () => {
                   menuRef={departmentMenuRef}
                   isOpen={showDepartmentMenu}
                   setIsOpen={setShowDepartmentMenu}
-                  buttonLabel="Department"
+                  buttonLabel="Target Programs"
                   selectedLabel={selectedDepartmentLabel}
-                  selectedValues={selectedDepartments}
-                  multiSelect
-                  icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" /></svg>}
-                  sections={departmentSections}
+                  selectedValue={selectedDepartments[0] || ''}
+                  icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                  sections={programFilterSections}
                   onSelect={(value) => {
-                    setSelectedDepartments(prev => 
-                      prev.includes(value) ? prev.filter(v => v !== value) : [...prev, value]
-                    );
+                    setSelectedDepartments((prev) => (prev[0] === value ? [] : [value]));
+                    setShowDepartmentMenu(false);
                   }}
-                  panelTitle=""
-                  panelWidthClass="w-56"
+                  panelTitle="Target Programs"
+                  menuWidthClass="w-44 sm:w-48"
+                  panelWidthClass="w-80 sm:w-96"
                   alignClass="right-0"
                 />
               </div>
               <MobileFilterButton
-                buttonLabel="Department"
+                buttonLabel="Target Programs"
                 selectedLabel={selectedDepartmentLabel}
-                selectedValues={selectedDepartments}
-                multiSelect
-                icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" /></svg>}
-                sections={departmentSections}
-                onSelect={() => {}}
-                onApply={(values) => setSelectedDepartments(values)}
-                onClear={() => setSelectedDepartments([])}
-                panelTitle="Department"
+                selectedValue={selectedDepartments[0] || ''}
+                icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                sections={programFilterSections}
+                onSelect={(value) => setSelectedDepartments((prev) => (prev[0] === value ? [] : [value]))}
+                panelTitle="Target Programs"
+              />
+
+              <div className="hidden md:block">
+                <FilterMenu
+                  menuRef={statusMenuRef}
+                  isOpen={showStatusMenu}
+                  setIsOpen={setShowStatusMenu}
+                  buttonLabel="Status"
+                  selectedLabel={selectedStatusLabel}
+                  selectedValue={selectedStatus}
+                  icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>}
+                  sections={statusSections}
+                  onSelect={(value) => {
+                    setSelectedStatus(value);
+                    setShowStatusMenu(false);
+                  }}
+                  panelTitle="Status"
+                  menuWidthClass="w-32 sm:w-36"
+                  panelWidthClass="w-44"
+                  alignClass="right-0"
+                />
+              </div>
+              <MobileFilterButton
+                buttonLabel="Status"
+                selectedLabel={selectedStatusLabel}
+                selectedValue={selectedStatus}
+                icon={<svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>}
+                sections={statusSections}
+                onSelect={(value) => setSelectedStatus(value)}
+                panelTitle="Status"
               />
 
               <div className="hidden md:block">
@@ -920,7 +1043,7 @@ const Employment = () => {
               />
               {activeFilterCount > 0 && (
                 <button
-                  onClick={() => { setSelectedLocations([]); setSelectedDepartments([]); setSelectedWorkTypes([]); }}
+                  onClick={() => { setSelectedLocations([]); setSelectedDepartments([]); setSelectedWorkTypes([]); setSelectedStatus('All'); }}
                   className="inline-flex h-[42px] items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 text-sm font-medium text-red-700 transition hover:bg-red-100"
                 >
                   Clear Filter
@@ -956,7 +1079,7 @@ const Employment = () => {
                 <tr className="border-b border-gray-200 bg-gray-50">
                   <th className="px-6 py-3 text-left text-sm font-semibold uppercase tracking-wider text-gray-500">Job Opportunity</th>
                   <th className="px-6 py-3 text-left text-sm font-semibold uppercase tracking-wider text-gray-500">Location</th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold uppercase tracking-wider text-gray-500">Department</th>
+                  <th className="px-6 py-3 text-left text-sm font-semibold uppercase tracking-wider text-gray-500">Target Programs</th>
                   <th className="px-6 py-3 text-left text-sm font-semibold uppercase tracking-wider text-gray-500">Work Type</th>
                   {isTeacher && (
                     <th className="px-6 py-3 text-right text-sm font-semibold uppercase tracking-wider text-gray-500">Actions</th>
@@ -992,6 +1115,10 @@ const Employment = () => {
                 ) : (
                   filteredJobs.map((job) => {
                     const poster = getJobPosterInfo(job);
+                    const deadlineStatus = getJobDeadlineStatus(job.application_deadline);
+                    const jobPrograms = Array.isArray(job.target_programs) && job.target_programs.length > 0
+                      ? job.target_programs
+                      : (job.department ? [job.department] : []);
 
                     return (
                       <tr
@@ -1001,9 +1128,14 @@ const Employment = () => {
                       >
                         <td className="px-6 py-4">
                           <div className="min-w-0">
-                            <p className="text-lg font-semibold text-blue-600 hover:text-blue-800 transition truncate">
-                              {job.job_title}
-                            </p>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="text-lg font-semibold text-blue-600 hover:text-blue-800 transition truncate">
+                                {job.job_title}
+                              </p>
+                              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${deadlineStatus.badgeClass}`}>
+                                {deadlineStatus.label}
+                              </span>
+                            </div>
                             <p className="text-sm font-medium text-slate-700 mt-0.5 truncate">
                               {job.company}
                             </p>
@@ -1023,12 +1155,40 @@ const Employment = () => {
                                 )}
                               </span>
                               <span>•</span>
-                              <span>Posted {job.created_at ? new Date(job.created_at).toLocaleDateString() : ''}</span>
+                              <span>Posted {job.created_at ? new Date(job.created_at).toLocaleDateString() : '—'}</span>
+                              {job.application_deadline && (
+                                <>
+                                  <span>•</span>
+                                  <span className={deadlineStatus.isClosed ? 'text-rose-600 font-medium' : ''}>
+                                    Deadline {new Date(job.application_deadline).toLocaleDateString()}
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </div>
                         </td>
-                        <td className="px-6 py-4 text-base text-gray-700">{job.location || '—'}</td>
-                        <td className="px-6 py-4 text-base text-gray-700">{job.department || '—'}</td>
+                        <td className="px-6 py-4 text-sm text-gray-700">{job.location || '—'}</td>
+                        <td className="px-6 py-4 text-sm text-gray-700">
+                          {jobPrograms.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {jobPrograms.slice(0, 3).map((prog) => (
+                                <span
+                                  key={prog}
+                                  className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-800 ring-1 ring-blue-200/80"
+                                >
+                                  {prog}
+                                </span>
+                              ))}
+                              {jobPrograms.length > 3 && (
+                                <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">
+                                  +{jobPrograms.length - 3}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-gray-400">—</span>
+                          )}
+                        </td>
                         <td className="px-6 py-4 text-base text-gray-700">
                           <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-50 px-3.5 py-1.5 text-sm font-semibold text-gray-600 whitespace-nowrap">
                             {job.job_type || '—'}
@@ -1396,7 +1556,7 @@ const Employment = () => {
 
                       <div>
                         <label className="block text-sm font-medium text-gray-700 mb-1">
-                          Location *
+                          Company Address / Location *
                         </label>
                         <input
                           type="text"
@@ -1405,49 +1565,8 @@ const Employment = () => {
                           onChange={handleInputChange}
                           required
                           className={fieldClass}
-                          placeholder="e.g. Makati City or Remote"
+                          placeholder="e.g. Lacson St., Bacolod City or Makati City"
                         />
-                      </div>
-
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">
-                          Department
-                        </label>
-                        <select
-                          name="department"
-                          value={modalDepartmentSelect}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setModalDepartmentSelect(val);
-                            if (val === 'Other') {
-                              setFormData((prev) => ({ ...prev, department: customModalDepartment }));
-                            } else {
-                              setCustomModalDepartment('');
-                              setFormData((prev) => ({ ...prev, department: val }));
-                            }
-                          }}
-                          className={selectFieldClass}
-                        >
-                          <option value="">Select department</option>
-                          {standardDepartments.map((dept) => (
-                            <option key={dept} value={dept}>{dept}</option>
-                          ))}
-                          <option value="Other">Other</option>
-                        </select>
-                        {modalDepartmentSelect === 'Other' && (
-                          <input
-                            type="text"
-                            value={customModalDepartment}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setCustomModalDepartment(val);
-                              setFormData((prev) => ({ ...prev, department: val }));
-                            }}
-                            placeholder="Enter custom department..."
-                            required
-                            className={`${fieldClass} mt-2`}
-                          />
-                        )}
                       </div>
 
                       <div>
@@ -1487,15 +1606,86 @@ const Employment = () => {
 
                       <div>
                         <label className="block text-sm font-medium text-gray-700 mb-1">
-                          Application Deadline
+                          Application Deadline *
                         </label>
                         <input
                           type="date"
                           name="application_deadline"
                           value={formData.application_deadline}
                           onChange={handleInputChange}
+                          required
                           className={fieldClass}
                         />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                          Target Programs / Courses *
+                        </label>
+                        <FilterMenu
+                          menuRef={modalProgramMenuRef}
+                          isOpen={showModalProgramMenu}
+                          setIsOpen={setShowModalProgramMenu}
+                          buttonLabel="Target Programs"
+                          selectedLabel={
+                            Array.isArray(formData.target_programs) && formData.target_programs.length > 0
+                              ? (formData.target_programs.includes('All Programs')
+                                  ? 'All Programs'
+                                  : `${formData.target_programs.length} selected`)
+                              : 'Select Target Programs'
+                          }
+                          selectedValues={Array.isArray(formData.target_programs) ? formData.target_programs : []}
+                          multiSelect
+                          showCheckboxes={false}
+                          icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
+                          sections={programFilterSections}
+                          onSelect={(value) => {
+                            setFormData((prev) => {
+                              const current = Array.isArray(prev.target_programs) ? prev.target_programs : [];
+                              if (value === 'All Programs') {
+                                return {
+                                  ...prev,
+                                  target_programs: current.includes('All Programs') ? [] : ['All Programs'],
+                                };
+                              }
+                              const withoutAll = current.filter((p) => p !== 'All Programs');
+                              const next = withoutAll.includes(value)
+                                ? withoutAll.filter((p) => p !== value)
+                                : [...withoutAll, value];
+                              return { ...prev, target_programs: next };
+                            });
+                          }}
+                          panelTitle="Select Target Programs"
+                          menuWidthClass="w-full"
+                          panelWidthClass="w-full"
+                          alignClass="left-0"
+                        />
+
+                        {Array.isArray(formData.target_programs) && formData.target_programs.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {formData.target_programs.map((prog) => (
+                              <span
+                                key={prog}
+                                className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                              >
+                                {prog}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setFormData((prev) => ({
+                                      ...prev,
+                                      target_programs: (prev.target_programs || []).filter((p) => p !== prog),
+                                    }))
+                                  }
+                                  className="ml-0.5 rounded-full text-blue-600 hover:text-blue-900"
+                                  aria-label={`Remove ${prog}`}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="sm:col-span-2">
@@ -1594,13 +1784,23 @@ const Employment = () => {
                 >
                   Back to Jobs
                 </button>
-                <button
-                  type="button"
-                  onClick={() => openApplicationLink(selectedJob)}
-                  className="inline-flex items-center justify-center rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-md shadow-blue-600/20 transition hover:bg-blue-700 focus:outline-none focus:ring-4 focus:ring-blue-100"
-                >
-                  Apply
-                </button>
+                {(() => {
+                  const detailStatus = getJobDeadlineStatus(selectedJob.application_deadline);
+                  return (
+                    <button
+                      type="button"
+                      disabled={detailStatus.isClosed}
+                      onClick={() => !detailStatus.isClosed && openApplicationLink(selectedJob)}
+                      className={`inline-flex items-center justify-center rounded-xl px-5 py-2.5 text-sm font-bold shadow-md transition focus:outline-none focus:ring-4 ${
+                        detailStatus.isClosed
+                          ? 'bg-gray-200 text-gray-500 shadow-none cursor-not-allowed'
+                          : 'bg-blue-600 text-white shadow-blue-600/20 hover:bg-blue-700 focus:ring-blue-100'
+                      }`}
+                    >
+                      {detailStatus.isClosed ? 'Position Closed' : 'Apply'}
+                    </button>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1608,7 +1808,17 @@ const Employment = () => {
             <div className="mx-auto max-w-5xl px-6 py-8 sm:px-8">
                 <div className="space-y-8">
                   <div>
-                    <h1 className="text-3xl font-bold tracking-tight text-slate-900">{selectedJob.job_title}</h1>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h1 className="text-3xl font-bold tracking-tight text-slate-900">{selectedJob.job_title}</h1>
+                      {(() => {
+                        const detailStatus = getJobDeadlineStatus(selectedJob.application_deadline);
+                        return (
+                          <span className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${detailStatus.badgeClass}`}>
+                            {detailStatus.label}
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <p className="mt-2 text-lg text-slate-500">{selectedJob.company}</p>
                   </div>
 
@@ -1743,21 +1953,6 @@ const Employment = () => {
                         </div>
                       </div>
 
-                      {/* Employment Type */}
-                      <div className="flex items-center gap-3.5 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 transition hover:bg-slate-50 hover:border-slate-200">
-                        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-600 border border-indigo-200/50">
-                          <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                            <path strokeLinecap="round" strokeLinejoin="round" d="M21 13.255A23.931 23.931 0 0112 15c-3.183 0-6.22-.62-9-1.745M16 6V4a2 2 0 00-2-2h-4a2 2 0 00-2 2v2m4 6h.01M5 20h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-                          </svg>
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Employment Type</p>
-                          <p className="mt-0.5 text-sm font-bold text-slate-900 truncate">
-                            {selectedJob.job_type || 'Full-time'}
-                          </p>
-                        </div>
-                      </div>
-
                       {/* Date Posted */}
                       <div className="flex items-center gap-3.5 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 transition hover:bg-slate-50 hover:border-slate-200">
                         <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-amber-500/10 text-amber-600 border border-amber-200/50">
@@ -1780,26 +1975,46 @@ const Employment = () => {
                       </div>
 
                       {/* Application Deadline */}
-                      {selectedJob.application_deadline && (
-                        <div className="flex items-center gap-3.5 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 transition hover:bg-slate-50 hover:border-slate-200">
-                          <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600 border border-rose-200/50">
-                            <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                              <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                            </svg>
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Deadline</p>
-                            <p className="mt-0.5 text-sm font-bold text-slate-900 truncate">
-                              {new Date(selectedJob.application_deadline).toLocaleDateString('en-US', {
-                                month: 'short',
-                                day: 'numeric',
-                                year: 'numeric'
-                              })}
-                            </p>
-                          </div>
+                      <div className="flex items-center gap-3.5 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 transition hover:bg-slate-50 hover:border-slate-200">
+                        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600 border border-rose-200/50">
+                          <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                          </svg>
                         </div>
-                      )}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Deadline</p>
+                          <p className="mt-0.5 text-sm font-bold text-slate-900 truncate">
+                            {selectedJob.application_deadline
+                              ? new Date(selectedJob.application_deadline).toLocaleDateString('en-US', {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  year: 'numeric'
+                                })
+                              : 'Not specified'}
+                          </p>
+                        </div>
+                      </div>
                     </div>
+                    {((Array.isArray(selectedJob.target_programs) && selectedJob.target_programs.length > 0) || selectedJob.department) && (
+                      <div className="mt-4 pt-4 border-t border-slate-100">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                          Target Programs / Courses
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(Array.isArray(selectedJob.target_programs) && selectedJob.target_programs.length > 0
+                            ? selectedJob.target_programs
+                            : [selectedJob.department]
+                          ).map((prog) => (
+                            <span
+                              key={prog}
+                              className="inline-flex items-center rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200/80"
+                            >
+                              {prog}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="rounded-2xl border border-slate-200/90 bg-white p-6 sm:p-8 shadow-xs">

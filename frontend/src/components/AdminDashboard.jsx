@@ -215,12 +215,23 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
   const donationData = Array.isArray(adminStats?.donationTrends) ? adminStats.donationTrends : [];
 
+  const parseJsonSafe = async (response, fallback = []) => {
+    const text = await response.text();
+    if (!text || !text.trim()) return fallback;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return fallback;
+    }
+  };
+
   const verifyStudentId = async (studentId) => {
     if (!studentId) return null;
 
     try {
       const token = localStorage.getItem('token');
-      const response = await fetch(`${API_BASE_URL}/auth/verify-student-id/${studentId}`, {
+      const response = await fetch(`${API_BASE_URL}/auth/verify-student-id/${encodeURIComponent(studentId)}`, {
+        cache: 'no-store',
         headers: {
           Authorization: `Bearer ${token}`
         }
@@ -228,7 +239,7 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
       if (!response.ok) return null;
 
-      return response.json();
+      return await parseJsonSafe(response, null);
     } catch (error) {
       console.error('Error verifying student ID:', error);
       return null;
@@ -239,17 +250,18 @@ const AdminDashboard = ({ pendingOnly = false }) => {
     try {
       const token = localStorage.getItem('token');
       const response = await fetch(`${API_BASE_URL}/auth/pending-registrations`, {
+        cache: 'no-store',
         headers: {
           Authorization: `Bearer ${token}`
         }
       });
 
       if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
+        const errBody = await parseJsonSafe(response, {});
         throw new Error(errBody.error || `Request failed with status ${response.status}`);
       }
 
-      const data = await response.json();
+      const data = await parseJsonSafe(response, []);
       const pendingList = Array.isArray(data) ? data : [];
       setPendingUsers(pendingList);
 
@@ -273,10 +285,11 @@ const AdminDashboard = ({ pendingOnly = false }) => {
     try {
       const token = localStorage.getItem('token');
       const response = await fetch(`${API_BASE_URL}/achievements/pending`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` }
       });
       if (!response.ok) return;
-      const data = await response.json();
+      const data = await parseJsonSafe(response, []);
       setPendingAchievements(Array.isArray(data) ? data : []);
     } catch (error) {
       console.error('Error fetching pending achievements:', error);
@@ -287,10 +300,11 @@ const AdminDashboard = ({ pendingOnly = false }) => {
     try {
       const token = localStorage.getItem('token');
       const response = await fetch(`${API_BASE_URL}/jobs/pending`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` }
       });
       if (!response.ok) return;
-      const data = await response.json();
+      const data = await parseJsonSafe(response, []);
       setPendingJobs(Array.isArray(data) ? data : []);
     } catch (error) {
       console.error('Error fetching pending job postings:', error);
@@ -316,7 +330,13 @@ const AdminDashboard = ({ pendingOnly = false }) => {
         throw new Error(data.error || 'Failed to update approval status');
       }
       const label = type === 'achievement' ? 'Achievement' : 'Job posting';
-      toast.success(`${label} ${status === 'APPROVED' ? 'approved and published' : 'rejected'}!`);
+      if (data?.edit_rejected) {
+        toast.success(`${label} edit rejected. Original post kept live.`);
+      } else if (data?.edit_approved) {
+        toast.success(`${label} edit approved and updated!`);
+      } else {
+        toast.success(`${label} ${status === 'APPROVED' ? 'approved and published' : 'rejected and deleted'}!`);
+      }
       if (type === 'achievement') {
         await fetchPendingAchievements();
       } else {
@@ -331,15 +351,27 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
   const promptPostApproval = (type, item, status) => {
     const isApprove = status === 'APPROVED';
+    const isEditRequest = String(item?.pending_action || '').toUpperCase() === 'EDIT' || Boolean(item?.has_pending_edit);
     const itemTitle = type === 'achievement' ? item.title : `${item.job_title} at ${item.company}`;
+    const noun = type === 'achievement' ? 'Achievement' : 'Job Posting';
+    const pageName = type === 'achievement' ? 'Achievements' : 'Employment';
+
+    const modalTitle = isEditRequest
+      ? (isApprove ? `Approve ${noun} Edit` : `Reject ${noun} Edit`)
+      : (isApprove ? `Approve ${noun}` : `Reject ${noun}`);
+
+    const modalMessage = isEditRequest
+      ? (isApprove
+          ? `Approve the edited changes for "${itemTitle}"? The updated version will replace the current post on the ${pageName} page.`
+          : `Reject the edited changes for "${itemTitle}"? The edits will be discarded and the original post will stay published.`)
+      : (isApprove
+          ? `Approve "${itemTitle}"? It will become visible on the ${pageName} page.`
+          : `Reject "${itemTitle}"? This pending post will be permanently deleted and will not be published.`);
+
     setConfirmModal({
       isOpen: true,
-      title: isApprove
-        ? `Approve ${type === 'achievement' ? 'Achievement' : 'Job Posting'}`
-        : `Reject ${type === 'achievement' ? 'Achievement' : 'Job Posting'}`,
-      message: isApprove
-        ? `Approve "${itemTitle}"? It will become visible on the ${type === 'achievement' ? 'Achievements' : 'Employment'} page.`
-        : `Reject "${itemTitle}"? It will not be published on the ${type === 'achievement' ? 'Achievements' : 'Employment'} page.`,
+      title: modalTitle,
+      message: modalMessage,
       confirmText: isApprove ? 'Approve' : 'Reject',
       confirmLoadingText: isApprove ? 'Approving...' : 'Rejecting...',
       type: isApprove ? 'info' : 'danger',
@@ -1234,7 +1266,7 @@ const AdminDashboard = ({ pendingOnly = false }) => {
               <thead className="bg-gray-50">
                 <tr>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Achievement</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Category</th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Request Type</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Submitted By</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Description</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Date</th>
@@ -1281,8 +1313,39 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-600">
-                          {ach.category || 'General'}
+                        <td className="px-4 py-4 text-sm">
+                          {(() => {
+                            const action = String(ach.pending_action || 'CREATE').toUpperCase();
+                            if (action === 'EDIT') {
+                              const changedLabels = Array.isArray(ach.edit_changes)
+                                ? ach.edit_changes.map((c) => c.label).filter(Boolean)
+                                : [];
+                              return (
+                                <div className="space-y-1">
+                                  <span className="inline-flex items-center rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-700 ring-1 ring-amber-200 whitespace-nowrap">
+                                    Edited Post
+                                  </span>
+                                  {changedLabels.length > 0 && (
+                                    <p className="text-[11px] leading-snug text-amber-800/90 max-w-[190px]">
+                                      Edited: {changedLabels.join(', ')}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            }
+                            if (action === 'DELETE') {
+                              return (
+                                <span className="inline-flex items-center rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-200 whitespace-nowrap">
+                                  Delete Request
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 ring-1 ring-blue-200 whitespace-nowrap">
+                                New Post
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="px-4 py-4 whitespace-nowrap">
                           <div className="text-sm font-medium text-gray-900">{submitterName}</div>
@@ -1463,8 +1526,31 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                   )}
                   <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3.5 text-xs">
                     <div>
-                      <span className="font-semibold text-slate-500 uppercase">Category</span>
-                      <p className="mt-0.5 text-sm font-medium text-slate-900">{previewPost.item.category || 'General'}</p>
+                      <span className="font-semibold text-slate-500 uppercase">Request Type</span>
+                      <p className="mt-1">
+                        {(() => {
+                          const action = String(previewPost.item.pending_action || 'CREATE').toUpperCase();
+                          if (action === 'EDIT') {
+                            return (
+                              <span className="inline-flex items-center rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-700 ring-1 ring-amber-200">
+                                Edited Post
+                              </span>
+                            );
+                          }
+                          if (action === 'DELETE') {
+                            return (
+                              <span className="inline-flex items-center rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-200">
+                                Delete Request
+                              </span>
+                            );
+                          }
+                          return (
+                            <span className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 ring-1 ring-blue-200">
+                              New Post
+                            </span>
+                          );
+                        })()}
+                      </p>
                     </div>
                     <div>
                       <span className="font-semibold text-slate-500 uppercase">Date</span>
@@ -1473,12 +1559,120 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                       </p>
                     </div>
                   </div>
+                  {String(previewPost.item.pending_action || '').toUpperCase() === 'EDIT' &&
+                    Array.isArray(previewPost.item.edit_changes) && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-amber-900">
+                            What Was Edited ({previewPost.item.edit_changes.length})
+                          </h4>
+                        </div>
+                        {previewPost.item.edit_changes.length === 0 ? (
+                          <p className="text-xs text-amber-800">No field changes detected.</p>
+                        ) : (
+                          <div className="space-y-3">
+                            {previewPost.item.edit_changes.map((change) => (
+                              <div key={change.field} className="rounded-lg border border-amber-200/80 bg-white p-3 text-xs space-y-2">
+                                <div className="font-semibold text-slate-800">{change.label}</div>
+                                {change.field === 'tagged_alumni' ? (
+                                  <div className="space-y-1.5">
+                                    {Array.isArray(change.added) && change.added.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold text-emerald-700">Added:</span>
+                                        {change.added.map((p) => (
+                                          <span key={`add-${p.id}`} className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                                            + {p.name}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {Array.isArray(change.removed) && change.removed.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold text-rose-700">Removed:</span>
+                                        {change.removed.map((p) => (
+                                          <span key={`rem-${p.id}`} className="inline-flex items-center rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 ring-1 ring-rose-200 line-through">
+                                            {p.name}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : change.field === 'image' ? (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                    <div className="rounded-lg bg-rose-50/70 p-2 border border-rose-100">
+                                      <span className="block text-[10px] font-semibold uppercase text-rose-700 mb-1">Previous Media</span>
+                                      {change.before ? (
+                                        /\.(mp4|mov|avi|mkv|webm)$/i.test(change.before) ? (
+                                          <video src={getImageUrl(change.before)} controls className="max-h-28 w-full rounded object-contain bg-slate-900" />
+                                        ) : (
+                                          <img src={getImageUrl(change.before)} alt="Previous" className="max-h-28 w-full rounded object-contain bg-slate-100" />
+                                        )
+                                      ) : (
+                                        <span className="text-slate-400 italic">None</span>
+                                      )}
+                                    </div>
+                                    <div className="rounded-lg bg-emerald-50/70 p-2 border border-emerald-100">
+                                      <span className="block text-[10px] font-semibold uppercase text-emerald-700 mb-1">New Media</span>
+                                      {change.after ? (
+                                        /\.(mp4|mov|avi|mkv|webm)$/i.test(change.after) ? (
+                                          <video src={getImageUrl(change.after)} controls className="max-h-28 w-full rounded object-contain bg-slate-900" />
+                                        ) : (
+                                          <img src={getImageUrl(change.after)} alt="Updated" className="max-h-28 w-full rounded object-contain bg-slate-100" />
+                                        )
+                                      ) : (
+                                        <span className="text-slate-400 italic">Removed</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="grid grid-cols-1 gap-1.5">
+                                    <div className="rounded-md bg-rose-50/70 px-2.5 py-1.5 border border-rose-100">
+                                      <span className="text-[10px] font-semibold uppercase text-rose-700 mr-1.5">Before:</span>
+                                      <span className="text-slate-700 whitespace-pre-wrap">
+                                        {change.field === 'date'
+                                          ? (change.before ? new Date(change.before).toLocaleDateString() : 'Not specified')
+                                          : (change.before || 'None')}
+                                      </span>
+                                    </div>
+                                    <div className="rounded-md bg-emerald-50/70 px-2.5 py-1.5 border border-emerald-100">
+                                      <span className="text-[10px] font-semibold uppercase text-emerald-700 mr-1.5">After:</span>
+                                      <span className="text-slate-900 font-medium whitespace-pre-wrap">
+                                        {change.field === 'date'
+                                          ? (change.after ? new Date(change.after).toLocaleDateString() : 'Not specified')
+                                          : (change.after || 'None')}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   <div>
                     <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500">Description</h4>
                     <p className="mt-1.5 whitespace-pre-wrap leading-relaxed text-slate-800">
                       {previewPost.item.description || 'No description provided.'}
                     </p>
                   </div>
+                  {Array.isArray(previewPost.item.tagged_alumni) && previewPost.item.tagged_alumni.length > 0 && (
+                    <div>
+                      <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Tagged Alumni ({previewPost.item.tagged_alumni.length})
+                      </h4>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {previewPost.item.tagged_alumni.map((tagged) => (
+                          <span
+                            key={tagged.id}
+                            className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                          >
+                            {tagged.name}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <>
@@ -1496,15 +1690,32 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                       <p className="mt-0.5 text-sm font-medium text-slate-900">{previewPost.item.job_type || 'Not specified'}</p>
                     </div>
                     <div>
-                      <span className="font-semibold text-slate-500 uppercase">Salary Range</span>
-                      <p className="mt-0.5 text-sm font-medium text-slate-900">{previewPost.item.salary_range || 'Not specified'}</p>
+                      <span className="font-semibold text-slate-500 uppercase">Posted Date</span>
+                      <p className="mt-0.5 text-sm font-medium text-slate-900">
+                        {previewPost.item.created_at ? new Date(previewPost.item.created_at).toLocaleDateString() : 'Not specified'}
+                      </p>
                     </div>
                     {previewPost.item.application_deadline && (
                       <div>
-                        <span className="font-semibold text-slate-500 uppercase">Deadline</span>
+                        <span className="font-semibold text-slate-500 uppercase">Application Deadline</span>
                         <p className="mt-0.5 text-sm font-medium text-slate-900">
                           {new Date(previewPost.item.application_deadline).toLocaleDateString()}
                         </p>
+                      </div>
+                    )}
+                    {Array.isArray(previewPost.item.target_programs) && previewPost.item.target_programs.length > 0 && (
+                      <div className="sm:col-span-2">
+                        <span className="font-semibold text-slate-500 uppercase">Target Programs / Courses</span>
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {previewPost.item.target_programs.map((prog) => (
+                            <span
+                              key={prog}
+                              className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                            >
+                              {prog}
+                            </span>
+                          ))}
+                        </div>
                       </div>
                     )}
                     {previewPost.item.application_url && (
@@ -1529,6 +1740,23 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                       {previewPost.item.description || 'No description provided.'}
                     </p>
                   </div>
+                  {Array.isArray(previewPost.item.tagged_alumni) && previewPost.item.tagged_alumni.length > 0 && (
+                    <div>
+                      <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Tagged Alumni ({previewPost.item.tagged_alumni.length})
+                      </h4>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {previewPost.item.tagged_alumni.map((tagged) => (
+                          <span
+                            key={tagged.id}
+                            className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                          >
+                            {tagged.name}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>

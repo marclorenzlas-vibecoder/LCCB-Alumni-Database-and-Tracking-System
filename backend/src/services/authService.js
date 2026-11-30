@@ -19,7 +19,8 @@ const DIRECTORY_SAFE_PRIVACY_FLAGS = {
   is_employment_public: false,
   is_location_public: false,
   is_social_links_public: false,
-  is_skills_public: false
+  is_skills_public: false,
+  is_achievements_public: false
 };
 
 const normalizeEmail = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : value);
@@ -463,7 +464,9 @@ async function loginUser(email, password) {
           isSocialLinksPublic: user.alumni.is_social_links_public,
           is_social_links_public: user.alumni.is_social_links_public,
           isSkillsPublic: user.alumni.is_skills_public,
-          is_skills_public: user.alumni.is_skills_public
+          is_skills_public: user.alumni.is_skills_public,
+          isAchievementsPublic: user.alumni.is_achievements_public,
+          is_achievements_public: user.alumni.is_achievements_public
         } : null
       }
     };

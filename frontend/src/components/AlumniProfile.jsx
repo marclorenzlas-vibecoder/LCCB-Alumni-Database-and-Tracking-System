@@ -1,9 +1,45 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import alumniService from '../services/alumniService';
 import { authService } from '../services/authService';
 import { toast } from 'react-toastify';
 import ConfirmModal from './ConfirmModal';
+
+const ClampedDescription = ({ text }) => {
+  const textRef = useRef(null);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+
+  useEffect(() => {
+    const checkOverflow = () => {
+      const el = textRef.current;
+      if (!el) return;
+      setIsOverflowing(el.scrollHeight > el.clientHeight + 1);
+    };
+    checkOverflow();
+    if (typeof ResizeObserver !== 'undefined' && textRef.current) {
+      const observer = new ResizeObserver(checkOverflow);
+      observer.observe(textRef.current);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', checkOverflow);
+    return () => window.removeEventListener('resize', checkOverflow);
+  }, [text]);
+
+  return (
+    <>
+      <p
+        ref={textRef}
+        className="text-gray-700 mt-2"
+        style={{ display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
+      >
+        {text}
+      </p>
+      {isOverflowing && (
+        <span className="text-sm font-semibold text-blue-600 hover:text-blue-800 mt-2 inline-block">Read more →</span>
+      )}
+    </>
+  );
+};
 
 const levelLabelMap = {
   INTEGRATED_SCHOOL: 'Integrated School',
@@ -317,6 +353,7 @@ const AlumniProfile = () => {
   const isLocationPublic = flagIsPublic('isLocationPublic', 'is_location_public', false);
   const isSocialLinksPublic = flagIsPublic('isSocialLinksPublic', 'is_social_links_public', false);
   const isSkillsPublic = flagIsPublic('isSkillsPublic', 'is_skills_public', false);
+  const isAchievementsPublic = flagIsPublic('isAchievementsPublic', 'is_achievements_public', false);
 
   const parsedSkills = useMemo(() => {
     if (!profile?.skills) return [];
@@ -392,7 +429,7 @@ const AlumniProfile = () => {
         achievements: []
       }
     ] : []),
-    achievements: profile.achievements && profile.achievements.length > 0 ? profile.achievements : [],
+    achievements: isAchievementsPublic && profile.achievements && profile.achievements.length > 0 ? profile.achievements : [],
     projects: profile.projects && profile.projects.length > 0 ? profile.projects : [],
     interests: profile.interests || ['Technology', 'Mentoring', 'Open Source'],
     languages: profile.languages || [
@@ -748,7 +785,11 @@ const AlumniProfile = () => {
     <div className="space-y-6">
       <div className="bg-white rounded-lg shadow-sm p-6">
         <h3 className="text-xl font-semibold text-gray-900 mb-6">Certifications & Achievements</h3>
-        {displayProfile.achievements.length > 0 ? (
+        {!isAchievementsPublic ? (
+          <div className="text-center py-8 text-gray-500">
+            <p>This alumnus&apos;s achievements are private.</p>
+          </div>
+        ) : displayProfile.achievements.length > 0 ? (
           <div className="space-y-4">
             {displayProfile.achievements.map((achievement) => (
               <div
@@ -765,16 +806,18 @@ const AlumniProfile = () => {
                   </svg>
                 </div>
                 <div className="flex-1">
-                  <h4 className="text-lg font-semibold text-gray-900">{achievement.title}</h4>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-lg font-semibold text-gray-900">{achievement.title}</h4>
+                    {achievement.is_tagged_achievement && (
+                      <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                        Tagged
+                      </span>
+                    )}
+                  </div>
                   <p className="text-blue-600 font-medium">{achievement.issuer}</p>
                   <p className="text-gray-500 text-sm">{achievement.date}</p>
                   {achievement.description && (
-                    <>
-                      <p className="text-gray-700 mt-2" style={{ display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{achievement.description}</p>
-                      {achievement.description.length > 120 && (
-                        <span className="text-sm font-semibold text-blue-600 hover:text-blue-800 mt-2 inline-block">Read more →</span>
-                      )}
-                    </>
+                    <ClampedDescription text={achievement.description} />
                   )}
                 </div>
               </div>

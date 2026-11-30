@@ -96,6 +96,10 @@ const PRIVACY_FIELD_MAP = [
     bodyKeys: ["isSkillsPublic", "is_skills_public"],
     dbKey: "is_skills_public",
   },
+  {
+    bodyKeys: ["isAchievementsPublic", "is_achievements_public"],
+    dbKey: "is_achievements_public",
+  },
 ];
 
 const parseBooleanFlag = (value) => {
@@ -138,6 +142,7 @@ const PRIVACY_DEFAULTS = {
   is_location_public: false,
   is_social_links_public: false,
   is_skills_public: false,
+  is_achievements_public: false,
 };
 
 const readPrivacyFlag = (entry = {}, key) => {
@@ -176,6 +181,8 @@ const alumniPrivacyPayload = (alumni = {}) => ({
   is_social_links_public: readPrivacyFlag(alumni, "is_social_links_public"),
   isSkillsPublic: readPrivacyFlag(alumni, "is_skills_public"),
   is_skills_public: readPrivacyFlag(alumni, "is_skills_public"),
+  isAchievementsPublic: readPrivacyFlag(alumni, "is_achievements_public"),
+  is_achievements_public: readPrivacyFlag(alumni, "is_achievements_public"),
 });
 
 const isStaffViewer = (viewer) => {
@@ -243,6 +250,10 @@ const sanitizeAlumniForViewer = (entry, viewer) => {
   }
   if (!isPublicFlag(entry, "is_skills_public")) {
     sanitized.skills = null;
+  }
+  if (!isPublicFlag(entry, "is_achievements_public")) {
+    sanitized.achievement = [];
+    sanitized.achievements = [];
   }
 
   return sanitized;
@@ -775,8 +786,36 @@ router.get("/:id", softAuth, async (req, res) => {
       return res.status(404).json({ error: "Alumni not found" });
     }
 
-    const historyByAlumniId = await getEducationHistoryByAlumniIds(prisma, [
-      alumni.id,
+    const [historyByAlumniId, profileAchievements] = await Promise.all([
+      getEducationHistoryByAlumniIds(prisma, [alumni.id]),
+      prisma.$queryRawUnsafe(
+        `SELECT id, alumni_id, title, category, image, description, date,
+                approval_status::text AS approval_status,
+                COALESCE(is_profile_only, false) AS is_profile_only,
+                COALESCE(tagged_alumni, '[]'::jsonb) AS tagged_alumni,
+                EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(COALESCE(tagged_alumni, '[]'::jsonb)) elem
+                  WHERE (elem->>'id') ~ '^[0-9]+$'
+                    AND (elem->>'id')::int = $1
+                ) AS is_tagged_achievement
+         FROM achievement
+         WHERE approval_status = 'APPROVED'
+           AND (
+             alumni_id = $1
+             OR (
+               COALESCE(is_profile_only, false) = false
+               AND EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements(COALESCE(tagged_alumni, '[]'::jsonb)) elem
+                 WHERE (elem->>'id') ~ '^[0-9]+$'
+                   AND (elem->>'id')::int = $1
+               )
+             )
+           )
+         ORDER BY date DESC NULLS LAST, id DESC`,
+        alumni.id
+      ).catch(() => []),
     ]);
     const canViewPrivate = canViewPrivateAlumniFields(req.user, alumni);
     const visibleAlumni = sanitizeAlumniForViewer(alumni, req.user);
@@ -790,7 +829,10 @@ router.get("/:id", softAuth, async (req, res) => {
     res.json({
       ...visibleAlumni,
       ...alumniPrivacyPayload(visibleAlumni),
-      achievements: Array.isArray(alumni.achievement) ? alumni.achievement : [],
+      achievements:
+        canViewPrivate || isPublicFlag(visibleAlumni, "is_achievements_public")
+          ? (Array.isArray(profileAchievements) ? profileAchievements : [])
+          : [],
       education_history: history,
       educationHistory: history,
     });

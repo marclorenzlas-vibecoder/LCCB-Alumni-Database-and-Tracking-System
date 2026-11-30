@@ -65,7 +65,11 @@ const AchievementDetail = () => {
     : 'Recently';
 
   const alumni = achievement?.alumni || {};
-  const alumniName = `${alumni.first_name || ''} ${alumni.last_name || ''}`.trim() || 'Anonymous Alumni';
+  const alumniName =
+    achievement?.honoree_name ||
+    `${alumni.first_name || ''} ${alumni.last_name || ''}`.trim() ||
+    achievement?.title ||
+    'Achievement';
   const renderBackToAchievementsButton = (className = '') => (
     <button
       onClick={() => navigate('/achievements')}
@@ -135,14 +139,14 @@ const AchievementDetail = () => {
             </div>
           </div>
 
-          <div className="w-full lg:max-w-[420px] lg:justify-self-end">
+          <div className="w-full lg:max-w-[420px] lg:justify-self-end space-y-4">
             {achievement.image ? (
-              <div className="rounded-lg overflow-hidden border border-gray-200 bg-white shadow-sm">
+              <div className="rounded-xl overflow-hidden border border-gray-200 bg-white shadow-sm">
                 {/\.(mp4|mov|avi|mkv|webm)$/i.test(achievement.image) ? (
                   <AchievementVideoPreview
                     src={achievement.image.startsWith('/') ? getImageUrl(achievement.image) : achievement.image}
-                    className="h-64 w-full rounded-lg sm:h-80"
-                    videoClassName="h-64 w-full rounded-lg object-cover sm:h-80"
+                    className="h-64 w-full rounded-xl sm:h-80"
+                    videoClassName="h-64 w-full rounded-xl object-cover sm:h-80"
                   />
                 ) : (
                   <img
@@ -150,7 +154,6 @@ const AchievementDetail = () => {
                     alt={achievement.title}
                     className="w-full h-auto object-cover"
                     style={{
-                      borderRadius: '8px',
                       maxHeight: '400px',
                       objectFit: 'cover'
                     }}
@@ -159,9 +162,8 @@ const AchievementDetail = () => {
               </div>
             ) : (
               <div
-                className="rounded-lg border border-gray-200 bg-gray-50 flex items-center justify-center"
+                className="rounded-xl border border-gray-200 bg-gray-50 flex items-center justify-center"
                 style={{
-                  borderRadius: '8px',
                   minHeight: '200px'
                 }}
               >

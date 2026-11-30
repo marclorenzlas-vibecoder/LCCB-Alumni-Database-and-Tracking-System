@@ -28,6 +28,48 @@ const createEducationEntry = (entry = {}) => ({
   batch: entry.batch ?? ''
 });
 
+const ExpandableDescription = ({ text, isExpanded, onToggle }) => {
+  const textRef = useRef(null);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+
+  useEffect(() => {
+    const checkOverflow = () => {
+      const el = textRef.current;
+      if (!el || isExpanded) return;
+      setIsOverflowing(el.scrollHeight > el.clientHeight + 1);
+    };
+    checkOverflow();
+    if (typeof ResizeObserver !== 'undefined' && textRef.current) {
+      const observer = new ResizeObserver(checkOverflow);
+      observer.observe(textRef.current);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', checkOverflow);
+    return () => window.removeEventListener('resize', checkOverflow);
+  }, [text, isExpanded]);
+
+  return (
+    <div>
+      <p
+        ref={textRef}
+        className="text-sm text-gray-600 mt-1"
+        style={isExpanded ? { whiteSpace: 'pre-wrap' } : { display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
+      >
+        {text}
+      </p>
+      {(isOverflowing || isExpanded) && (
+        <button
+          type="button"
+          onClick={onToggle}
+          className="text-xs font-semibold text-blue-600 hover:text-blue-800 mt-1 focus:outline-none"
+        >
+          {isExpanded ? 'Read Less' : 'Read More'}
+        </button>
+      )}
+    </div>
+  );
+};
+
 const ALUMNI_PAGE_SIZE = 30;
 const ALUMNI_CACHE_LIST_KEY = 'lccb_cached_alumni_list';
 const ALUMNI_CACHE_COUNT_KEY = 'lccb_alumni_cached_count';
@@ -300,6 +342,8 @@ const AlumniDirectory = () => {
   const [selectedLevel, setSelectedLevel] = useState('');
   const [selectedBatch, setSelectedBatch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
+  const [vouchRequests, setVouchRequests] = useState([]);
+  const [vouchSubmittingId, setVouchSubmittingId] = useState(null);
   const [sortOrder] = useState({ field: 'id', direction: 'desc' });
   const [currentPage, setCurrentPage] = useState(1);
   const [showLevelMenu, setShowLevelMenu] = useState(false);
@@ -319,6 +363,7 @@ const AlumniDirectory = () => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [viewingAlumni, setViewingAlumni] = useState(null);
+  const viewRequestIdRef = useRef(0);
   const [editingAlumni, setEditingAlumni] = useState(null);
 
   // Related record modals
@@ -428,7 +473,6 @@ const AlumniDirectory = () => {
   }, [myAlumniRecord]);
 
   const myCourses = useMemo(() => {
-    if (!myAlumniRecord) return [];
     const courses = [];
     const addCourse = (value) => {
       const normalized = String(value || '').trim().toUpperCase();
@@ -436,13 +480,38 @@ const AlumniDirectory = () => {
         courses.push(normalized);
       }
     };
-    addCourse(myAlumniRecord.course);
-    addCourse(myAlumniRecord.directoryCourse);
-    if (myAlumniRecord.educationHistory) {
-      myAlumniRecord.educationHistory.forEach((edu) => addCourse(edu.course));
+    if (myAlumniRecord) {
+      addCourse(myAlumniRecord.course);
+      addCourse(myAlumniRecord.directoryCourse);
+      if (myAlumniRecord.educationHistory) {
+        myAlumniRecord.educationHistory.forEach((edu) => addCourse(edu.course));
+      }
+    }
+    if (courses.length === 0 && currentUser?.alumni?.course) {
+      addCourse(currentUser.alumni.course);
     }
     return courses;
-  }, [myAlumniRecord]);
+  }, [myAlumniRecord, currentUser]);
+
+  const defaultScopeLabels = useMemo(() => {
+    const PROGRAM_LEVELS = new Set(['COLLEGE', 'ETEEAP', 'GRAD_SCHOOL']);
+    const primaryCourse = myAlumniRecord?.directoryCourse || myAlumniRecord?.course || currentUser?.alumni?.course || '';
+    if (myEducationCriteria.length > 0) {
+      return myEducationCriteria.map((crit) => {
+        const parts = [];
+        if (crit.level) parts.push(getLevelLabel(crit.level));
+        if (crit.batch !== null && crit.batch !== undefined) parts.push(`Batch ${crit.batch}`);
+        if (crit.level && PROGRAM_LEVELS.has(crit.level) && primaryCourse) {
+          parts.push(primaryCourse);
+        }
+        return parts.join(' • ');
+      }).filter(Boolean);
+    }
+    const fallbackParts = [];
+    if (myBatches.length > 0) fallbackParts.push(`Batch ${myBatches.join(', ')}`);
+    if (primaryCourse) fallbackParts.push(primaryCourse);
+    return fallbackParts.length > 0 ? [fallbackParts.join(' • ')] : [];
+  }, [myEducationCriteria, myAlumniRecord, currentUser, myBatches]);
 
   // Education history helpers
   const handleEducationHistoryChange = (index, field, value) => {
@@ -478,8 +547,66 @@ const AlumniDirectory = () => {
     }
   };
 
+  const fetchVouchRequests = async () => {
+    if (isTeacher) return;
+    try {
+      const token = localStorage.getItem('token');
+      if (!token) return;
+      const res = await fetch(`${API_BASE_URL}/auth/vouch-requests`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setVouchRequests(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error('Failed to fetch batchmate vouch requests:', err);
+    }
+  };
+
+  const handleVouchDecision = async (pendingId, decision) => {
+    setVouchSubmittingId(pendingId);
+    try {
+      const token = localStorage.getItem('token');
+      const res = await fetch(`${API_BASE_URL}/auth/vouch-requests/${pendingId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ decision })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to submit vouch');
+      }
+      setVouchRequests((prev) =>
+        prev.map((req) =>
+          req.id === pendingId
+            ? {
+              ...req,
+              my_decision: data.my_decision,
+              vouch_count: data.vouch_count,
+              is_batch_verified: data.is_batch_verified,
+              vouchers: data.vouchers || req.vouchers
+            }
+            : req
+        )
+      );
+      toast.success(
+        decision === 'VOUCHED'
+          ? `Vouched! (${data.vouch_count}/${data.required_vouches} batchmates confirmed)`
+          : 'Marked as not recognized.'
+      );
+    } catch (err) {
+      toast.error(err.message || 'Could not submit vouch decision');
+    } finally {
+      setVouchSubmittingId(null);
+    }
+  };
+
   useEffect(() => {
     fetchAlumni();
+    fetchVouchRequests();
   }, []);
 
   const statusUserIdKey = useMemo(() => {
@@ -510,11 +637,19 @@ const AlumniDirectory = () => {
     const unsubDeleted = realtimeClient.subscribe('alumni.deleted', () => {
       fetchAlumni();
     });
+    const unsubVouchReq = realtimeClient.subscribe('registration.vouch_requested', () => {
+      fetchVouchRequests();
+    });
+    const unsubVouched = realtimeClient.subscribe('registration.vouched', () => {
+      fetchVouchRequests();
+    });
     return () => {
       unsubProfile();
       unsubAlumni();
       unsubCreated();
       unsubDeleted();
+      unsubVouchReq();
+      unsubVouched();
     };
   }, []);
 
@@ -698,8 +833,26 @@ const AlumniDirectory = () => {
       );
     }
 
-    // Sort
+    // Sort by Level group first, then by selected sort field
+    const LEVEL_ORDER = [
+      'GRAD_SCHOOL',
+      'COLLEGE',
+      'ETEEAP',
+      'SENIOR_HIGH',
+      'SENIOR_HIGH_SCHOOL',
+      'HIGH_SCHOOL',
+      'NIGHT_HIGH',
+      'INTEGRATED_SCHOOL',
+    ];
+    const getLevelRank = (record) => {
+      const raw = String(record?.level || record?.directoryLevel || '').trim().toUpperCase();
+      const idx = LEVEL_ORDER.indexOf(raw);
+      return idx === -1 ? LEVEL_ORDER.length : idx;
+    };
+
     data.sort((a, b) => {
+      const rankDiff = getLevelRank(a) - getLevelRank(b);
+      if (rankDiff !== 0) return rankDiff;
       const field = sortOrder.field;
       const dir = sortOrder.direction === 'asc' ? 1 : -1;
       let av = a[field];
@@ -982,8 +1135,19 @@ const AlumniDirectory = () => {
     }
   };
 
-  // Open view modal & load related records
+  const closeViewModal = () => {
+    viewRequestIdRef.current += 1;
+    setShowViewModal(false);
+    setViewingAlumni(null);
+    setAchievements([]);
+    setCareers([]);
+    setIsLoadingRelatedRecords(false);
+  };
+
+  // Open view modal & load related records (guarded against stale async responses)
   const openViewModal = async (alumnus) => {
+    const requestId = ++viewRequestIdRef.current;
+
     // Set initial data and open modal immediately
     setViewingAlumni(alumnus);
     setAchievements([]);
@@ -993,27 +1157,47 @@ const AlumniDirectory = () => {
     setShowViewModal(true);
 
     try {
-      // Fetch fresh normalized alumni data (with profile image URL prepended, social links, etc.)
-      const normalized = await alumniService.getAlumniById(alumnus.id);
+      const canViewCareersInitial = canViewEmploymentHistory(alumnus);
+      const canViewAchievementsInitial = fieldIsPublic(alumnus, 'isAchievementsPublic', 'is_achievements_public');
+      const [normalized, initialAch, initialCar] = await Promise.all([
+        alumniService.getAlumniById(alumnus.id),
+        canViewAchievementsInitial
+          ? achievementService.getAchievementsByAlumni(alumnus.id)
+          : Promise.resolve(null),
+        canViewCareersInitial
+          ? careerService.getCareersByAlumni(alumnus.id)
+          : Promise.resolve(null)
+      ]);
+
+      if (viewRequestIdRef.current !== requestId) return;
+
       if (normalized) {
         setViewingAlumni(normalized);
       }
 
       const effectiveAlumni = normalized || alumnus;
-      const [ach, car] = await Promise.all([
-        achievementService.getAchievementsByAlumni(alumnus.id),
-        canViewEmploymentHistory(effectiveAlumni)
-          ? careerService.getCareersByAlumni(alumnus.id)
-          : Promise.resolve([])
-      ]);
+      let ach = initialAch;
+      if (ach === null && fieldIsPublic(effectiveAlumni, 'isAchievementsPublic', 'is_achievements_public')) {
+        ach = await achievementService.getAchievementsByAlumni(alumnus.id);
+        if (viewRequestIdRef.current !== requestId) return;
+      }
+      let car = initialCar;
+      if (car === null && canViewEmploymentHistory(effectiveAlumni)) {
+        car = await careerService.getCareersByAlumni(alumnus.id);
+        if (viewRequestIdRef.current !== requestId) return;
+      }
+
       setAchievements(ach || []);
       setCareers(car || []);
     } catch (e) {
+      if (viewRequestIdRef.current !== requestId) return;
       console.warn('Failed loading related records:', e.message);
       setAchievements([]);
       setCareers([]);
     } finally {
-      setIsLoadingRelatedRecords(false);
+      if (viewRequestIdRef.current === requestId) {
+        setIsLoadingRelatedRecords(false);
+      }
     }
   };
 
@@ -1036,7 +1220,7 @@ const AlumniDirectory = () => {
       educationHistory: alumnus.educationHistory || alumnus.education_history || []
     });
     setEducationHistory(
-      alumnus.educationHistory && alumnus.educationHistory.length > 0 
+      alumnus.educationHistory && alumnus.educationHistory.length > 0
         ? alumnus.educationHistory.map(entry => ({ level: entry.level, batch: entry.batch }))
         : [createEducationEntry()]
     );
@@ -1054,8 +1238,7 @@ const AlumniDirectory = () => {
           await alumniService.deleteAlumni(alumnus.id);
           setAlumni(prev => prev.filter(a => a.id !== alumnus.id));
           toast.success('Alumni profile deleted successfully');
-          setShowViewModal(false);
-          setViewingAlumni(null);
+          closeViewModal();
           setConfirmModal(m => ({ ...m, isOpen: false }));
         } catch (err) {
           console.error('Error deleting alumni:', err);
@@ -1234,8 +1417,8 @@ const AlumniDirectory = () => {
       }}
       disabled={!selectedBatch}
       className={`inline-flex h-[50px] w-full sm:w-auto shrink-0 items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-semibold shadow-sm transition ${selectedBatch
-          ? 'border-blue-200 bg-blue-50 text-blue-700 hover:border-blue-300 hover:bg-blue-100'
-          : 'cursor-not-allowed border-gray-200 bg-gray-100 text-gray-400'
+        ? 'border-blue-200 bg-blue-50 text-blue-700 hover:border-blue-300 hover:bg-blue-100'
+        : 'cursor-not-allowed border-gray-200 bg-gray-100 text-gray-400'
         }`}
     >
       <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent bg-transparent">
@@ -1280,11 +1463,11 @@ const AlumniDirectory = () => {
         {showViewModal && viewingAlumni && (
           <div className="fixed inset-0 z-[100] bg-gray-50 overflow-y-auto">
             {/* ── Profile Header (no blue background) ── */}
-            <div className="relative bg-white" style={{minHeight: '0'}}>
+            <div className="relative bg-white" style={{ minHeight: '0' }}>
               {/* Top bar */}
               <div className="relative flex items-center justify-between px-5 pt-5 pb-2 sm:px-8">
                 <button
-                  onClick={() => { setShowViewModal(false); setViewingAlumni(null); setIsLoadingRelatedRecords(false); }}
+                  onClick={closeViewModal}
                   className="inline-flex items-center rounded-full border border-blue-100 bg-white px-4 py-2 text-sm font-semibold text-blue-950 shadow-sm transition-all duration-200 hover:-translate-x-0.5 hover:border-blue-200 hover:bg-blue-50 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 >
                   Back to Directory
@@ -1312,7 +1495,7 @@ const AlumniDirectory = () => {
               <div className="relative px-5 sm:px-8 pt-4 pb-8">
                 <div className="flex flex-col sm:flex-row items-center sm:items-end gap-5">
                   <div className="relative flex-shrink-0">
-                    <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden shadow-2xl" style={{boxShadow: '0 0 0 4px rgba(255,255,255,0.25), 0 20px 50px rgba(0,0,0,0.08)'}}>
+                    <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden shadow-2xl" style={{ boxShadow: '0 0 0 4px rgba(255,255,255,0.25), 0 20px 50px rgba(0,0,0,0.08)' }}>
                       <img
                         src={viewingAlumni.profileImage || getInitialAvatarSrc(viewingAlumni.firstName, viewingAlumni.lastName, 200)}
                         onError={(event) => handleProfileImageError(event, viewingAlumni.firstName, viewingAlumni.lastName, 200)}
@@ -1357,7 +1540,6 @@ const AlumniDirectory = () => {
                   <div className="rounded-lg border border-transparent bg-transparent py-3 px-4 md:col-span-2">
                     <h3 className="text-lg font-semibold text-gray-900 mb-4 flex items-center"><svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 mr-2 text-blue-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>Academic Information</h3>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 mb-6">
-                      {fieldIsPublic(viewingAlumni, 'isStudentIdPublic', 'is_student_id_public') && <div><label className="text-sm font-medium text-gray-500">School ID / Student Number</label><p className="text-gray-900 mt-1 font-mono">{viewingAlumni.student_id || 'Not provided'}</p></div>}
                       {fieldIsPublic(viewingAlumni, 'isCoursePublic', 'is_course_public') && <div><label className="text-sm font-medium text-gray-500">Course</label><p className="text-gray-900 mt-1">{viewingAlumni.course || 'Not provided'}</p></div>}
                       {fieldIsPublic(viewingAlumni, 'isGraduationYearPublic', 'is_graduation_year_public') && <div><label className="text-sm font-medium text-gray-500">Graduation Year</label><p className="text-gray-900 mt-1">{viewingAlumni.graduation_year || viewingAlumni.graduationYear || 'Not provided'}</p></div>}
                     </div>
@@ -1464,6 +1646,7 @@ const AlumniDirectory = () => {
                     </div>
                   )}
                   {/* Achievements */}
+                  {fieldIsPublic(viewingAlumni, 'isAchievementsPublic', 'is_achievements_public') && (
                   <div className="rounded-lg border border-transparent bg-transparent py-3 px-4 md:col-span-2">
                     <div className="flex items-center justify-between mb-4">
                       <h3 className="text-lg font-semibold text-gray-900 flex items-center">
@@ -1492,24 +1675,20 @@ const AlumniDirectory = () => {
                             <div key={a.id} className="rounded-2xl border border-transparent bg-transparent p-4">
                               <div className="flex justify-between items-start">
                                 <div className="flex-1">
-                                  <h4 className="font-medium text-gray-900">{a.title}</h4>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <h4 className="font-medium text-gray-900">{a.title}</h4>
+                                    {a.is_tagged_achievement && (
+                                      <span className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                                        Tagged
+                                      </span>
+                                    )}
+                                  </div>
                                   {a.description && (
-                                    <div>
-                                      <p 
-                                        className="text-sm text-gray-600 mt-1" 
-                                        style={isExpanded ? { whiteSpace: 'pre-wrap' } : { display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
-                                      >
-                                        {a.description}
-                                      </p>
-                                      {a.description.length > 120 && (
-                                        <button 
-                                          onClick={() => setExpandedAchievements(prev => ({ ...prev, [a.id]: !prev[a.id] }))}
-                                          className="text-xs font-semibold text-blue-600 hover:text-blue-800 mt-1 focus:outline-none"
-                                        >
-                                          {isExpanded ? 'Read Less' : 'Read More'}
-                                        </button>
-                                      )}
-                                    </div>
+                                    <ExpandableDescription
+                                      text={a.description}
+                                      isExpanded={isExpanded}
+                                      onToggle={() => setExpandedAchievements(prev => ({ ...prev, [a.id]: !prev[a.id] }))}
+                                    />
                                   )}
                                   {a.date && <p className="text-xs text-gray-500 mt-2">{new Date(a.date).toLocaleDateString()}</p>}
                                 </div>
@@ -1527,6 +1706,7 @@ const AlumniDirectory = () => {
                       )}
                     </div>
                   </div>
+                  )}
                   {/* Employment */}
                   {canViewEmploymentHistory(viewingAlumni) && <div className="rounded-lg border border-transparent bg-transparent py-3 px-4 md:col-span-2">
                     <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -1994,6 +2174,69 @@ const AlumniDirectory = () => {
           </div>
         )}
 
+        {/* Batchmate Vouch Requests (for verified alumni when a batchmate registered without Student ID) */}
+        {!isTeacher && vouchRequests.length > 0 && (
+          <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-4">
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-900">
+                    Batchmate Vouch Requests ({vouchRequests.length})
+                  </h3>
+                  <p className="text-xs text-amber-800/80">
+                    These alumni registered for your batch without a Student ID. 3 verified batchmates must vouch before final admin approval.
+                  </p>
+                </div>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                {vouchRequests.map((req) => {
+                  const fullName = `${req.first_name || ''} ${req.last_name || ''}`.trim() || req.username || req.email;
+                  const isBusy = vouchSubmittingId === req.id;
+                  return (
+                    <div key={req.id} className="flex flex-col justify-between gap-3 rounded-xl border border-amber-200 bg-white p-3.5 shadow-2xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-slate-900">{fullName}</p>
+                          <p className="text-xs text-slate-500">
+                            Batch {req.batch}{req.course ? ` · ${req.course}` : ''}{req.level ? ` · ${getLevelLabel(req.level)}` : ''}
+                          </p>
+                        </div>
+                        <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${req.is_batch_verified ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                          {req.vouch_count}/{req.required_vouches} vouched
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleVouchDecision(req.id, 'VOUCHED')}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 ${req.my_decision === 'VOUCHED'
+                            ? 'bg-emerald-600 text-white'
+                            : 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                            }`}
+                        >
+                          {req.my_decision === 'VOUCHED' ? 'Vouched ✓' : 'Confirm Batchmate'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleVouchDecision(req.id, 'DECLINED')}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 ${req.my_decision === 'DECLINED'
+                            ? 'bg-rose-600 text-white'
+                            : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                            }`}
+                        >
+                          {req.my_decision === 'DECLINED' ? 'Not Recognized' : "Don't Recognize"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Filters */}
         <div className="border-b border-gray-200 bg-gray-50 px-4 py-4">
           <div className="flex flex-col gap-4">
@@ -2167,107 +2410,120 @@ const AlumniDirectory = () => {
 
         {/* Alumni list */}
         <div ref={alumniListRef}>
-        {!loading && !error && usesAlumniPagination && (
-          <div className="border-b border-gray-100 bg-white px-4 py-3 sm:px-6">
-            <p className="text-sm font-medium text-slate-500">
-              Showing {pageStartItem}-{pageEndItem} of {filteredAlumni.length} alumni
-            </p>
-          </div>
-        )}
-        <div className="grid auto-rows-[104px] content-start items-stretch gap-3 px-4 py-4 sm:px-6 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
-          {(loading || isPageChanging) && (
-            <>
-              {Array.from({ length: skeletonCount }).map((_, index) => (
-                <div key={`skel-${index}`} className="flex h-full min-h-[104px] w-full items-center gap-3 rounded-xl border border-slate-100 bg-white p-4 shadow-sm animate-pulse">
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div className="h-14 w-14 shrink-0 rounded-full bg-slate-200"></div>
-                    <div className="flex-1 space-y-2.5 py-1 min-w-0">
-                      <div className="h-4 w-1/2 rounded bg-slate-200"></div>
-                      <div className="flex gap-2">
-                        <div className="h-3.5 w-16 rounded bg-slate-200"></div>
-                        <div className="h-3.5 w-20 rounded bg-slate-200"></div>
+          {!loading && !error && !isTeacher && !hasExplicitFilter && defaultScopeLabels.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 bg-slate-50/70 px-4 py-2.5 sm:px-6">
+              <span className="text-xs font-medium text-slate-500">Showing your batchmates:</span>
+              {defaultScopeLabels.map((label) => (
+                <span
+                  key={label}
+                  className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
+                >
+                  {label}
+                </span>
+              ))}
+            </div>
+          )}
+          {!loading && !error && usesAlumniPagination && (
+            <div className="border-b border-gray-100 bg-white px-4 py-3 sm:px-6">
+              <p className="text-sm font-medium text-slate-500">
+                Showing {pageStartItem}-{pageEndItem} of {filteredAlumni.length} alumni
+              </p>
+            </div>
+          )}
+          <div className="grid auto-rows-[104px] content-start items-stretch gap-3 px-4 py-4 sm:px-6 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
+            {(loading || isPageChanging) && (
+              <>
+                {Array.from({ length: skeletonCount }).map((_, index) => (
+                  <div key={`skel-${index}`} className="flex h-full min-h-[104px] w-full items-center gap-3 rounded-xl border border-slate-100 bg-white p-4 shadow-sm animate-pulse">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="h-14 w-14 shrink-0 rounded-full bg-slate-200"></div>
+                      <div className="flex-1 space-y-2.5 py-1 min-w-0">
+                        <div className="h-4 w-1/2 rounded bg-slate-200"></div>
+                        <div className="flex gap-2">
+                          <div className="h-3.5 w-16 rounded bg-slate-200"></div>
+                          <div className="h-3.5 w-20 rounded bg-slate-200"></div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
+            {error && !loading && !isPageChanging && (
+              <div className="col-span-full rounded-lg border border-red-200 bg-red-50 px-4 py-6 text-center text-sm text-red-600">{error}</div>
+            )}
+            {!loading && !isPageChanging && !error && filteredAlumni.length === 0 && (
+              <div className="col-span-full rounded-lg border border-gray-200 bg-white px-4 py-6 text-center text-sm text-gray-500">No alumni found.</div>
+            )}
+            {!loading && !isPageChanging && !error && paginatedAlumni.map((a) => {
+              const fullName = `${a.firstName || ''} ${a.lastName || ''}`.trim() || 'Unnamed Alumni';
+              const userStatus = userStatuses[getAlumniChatUserId(a)];
+              const isOnline = Boolean(userStatus?.online);
+
+              return (
+                <div
+                  key={a.id}
+                  role="button"
+                  tabIndex={0}
+                  className="alumni-directory-card group flex h-full min-h-[104px] w-full cursor-pointer items-center gap-3.5 rounded-xl border border-slate-100 bg-white p-4 text-left shadow-[0_4px_20px_-10px_rgba(15,23,42,0.05)] transition-all duration-300 hover:-translate-y-1 hover:border-blue-200 hover:bg-gradient-to-br hover:from-white hover:to-blue-50/10 hover:shadow-[0_20px_35px_-15px_rgba(37,99,235,0.12)] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+                  onClick={() => openViewModal(a)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      openViewModal(a);
+                    }
+                  }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                    <div className="relative h-14 w-14 shrink-0">
+                      <img
+                        src={a.profileImage || getInitialAvatarSrc(a.firstName, a.lastName, 96)}
+                        onError={(event) => handleProfileImageError(event, a.firstName, a.lastName, 96)}
+                        alt={fullName}
+                        className="h-14 w-14 rounded-full object-cover border border-slate-200/80 shadow-sm"
+                      />
+                      {isOnline ? (
+                        <span className="absolute bottom-0 right-0 flex h-3.5 w-3.5">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
+                          <span className="relative inline-flex rounded-full h-3.5 w-3.5 border-2 border-white bg-green-500"></span>
+                        </span>
+                      ) : (
+                        <span className="absolute bottom-0 right-0 block h-3.5 w-3.5 rounded-full border-2 border-white bg-slate-300" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-blue-600 transition-colors sm:text-base" title={fullName}>{fullName}</h3>
+                      {fieldIsPublic(a, 'isCoursePublic', 'is_course_public') && a.course ? (
+                        <p className="truncate text-xs font-semibold text-slate-500 mt-0.5" title={a.course}>
+                          {a.course}
+                        </p>
+                      ) : (
+                        <p className="text-xs font-medium text-slate-400 mt-0.5 italic">
+                          Course hidden
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-1.5 mt-2">
+                        {fieldIsPublic(a, 'isEducationHistoryPublic', 'is_education_history_public') && a.level ? (
+                          <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 uppercase tracking-wide">
+                            {getLevelLabel(a.level)}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
+                            Level hidden
+                          </span>
+                        )}
+                        {a.batch && (
+                          <span className="inline-flex items-center rounded bg-amber-50/80 border border-amber-100/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 uppercase tracking-wide">
+                            Batch {a.batch}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
                 </div>
-              ))}
-            </>
-          )}
-          {error && !loading && !isPageChanging && (
-            <div className="col-span-full rounded-lg border border-red-200 bg-red-50 px-4 py-6 text-center text-sm text-red-600">{error}</div>
-          )}
-          {!loading && !isPageChanging && !error && filteredAlumni.length === 0 && (
-            <div className="col-span-full rounded-lg border border-gray-200 bg-white px-4 py-6 text-center text-sm text-gray-500">No alumni found.</div>
-          )}
-          {!loading && !isPageChanging && !error && paginatedAlumni.map(a => {
-            const fullName = `${a.firstName || ''} ${a.lastName || ''}`.trim() || 'Unnamed Alumni';
-            const userStatus = userStatuses[getAlumniChatUserId(a)];
-            const isOnline = Boolean(userStatus?.online);
-
-            return (
-              <div
-                key={a.id}
-                role="button"
-                tabIndex={0}
-                className="alumni-directory-card group flex h-full min-h-[104px] w-full cursor-pointer items-center gap-3.5 rounded-xl border border-slate-100 bg-white p-4 text-left shadow-[0_4px_20px_-10px_rgba(15,23,42,0.05)] transition-all duration-300 hover:-translate-y-1 hover:border-blue-200 hover:bg-gradient-to-br hover:from-white hover:to-blue-50/10 hover:shadow-[0_20px_35px_-15px_rgba(37,99,235,0.12)] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
-                onClick={() => openViewModal(a)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    openViewModal(a);
-                  }
-                }}
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-3.5">
-                  <div className="relative h-14 w-14 shrink-0">
-                    <img
-                      src={a.profileImage || getInitialAvatarSrc(a.firstName, a.lastName, 96)}
-                      onError={(event) => handleProfileImageError(event, a.firstName, a.lastName, 96)}
-                      alt={fullName}
-                      className="h-14 w-14 rounded-full object-cover border border-slate-200/80 shadow-sm"
-                    />
-                    {isOnline ? (
-                      <span className="absolute bottom-0 right-0 flex h-3.5 w-3.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-3.5 w-3.5 border-2 border-white bg-green-500"></span>
-                      </span>
-                    ) : (
-                      <span className="absolute bottom-0 right-0 block h-3.5 w-3.5 rounded-full border-2 border-white bg-slate-300" />
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-blue-600 transition-colors sm:text-base" title={fullName}>{fullName}</h3>
-                    {fieldIsPublic(a, 'isCoursePublic', 'is_course_public') && a.course ? (
-                      <p className="truncate text-xs font-semibold text-slate-500 mt-0.5" title={a.course}>
-                        {a.course}
-                      </p>
-                    ) : (
-                      <p className="text-xs font-medium text-slate-400 mt-0.5 italic">
-                        Course hidden
-                      </p>
-                    )}
-                    <div className="flex flex-wrap gap-1.5 mt-2">
-                      {fieldIsPublic(a, 'isEducationHistoryPublic', 'is_education_history_public') && a.level ? (
-                        <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 uppercase tracking-wide">
-                          {getLevelLabel(a.level)}
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
-                          Level hidden
-                        </span>
-                      )}
-                      {a.batch && (
-                        <span className="inline-flex items-center rounded bg-amber-50/80 border border-amber-100/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 uppercase tracking-wide">
-                          Batch {a.batch}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
         </div>
 
         {!loading && !error && usesAlumniPagination && (
@@ -2287,11 +2543,10 @@ const AlumniDirectory = () => {
                   type="button"
                   onClick={() => changeAlumniPage(page)}
                   aria-current={currentPage === page ? 'page' : undefined}
-                  className={`inline-flex h-11 min-w-[52px] items-center justify-center rounded-lg border px-4 text-sm font-bold shadow-sm transition ${
-                    currentPage === page
-                      ? 'border-blue-600 bg-blue-600 text-white'
-                      : 'border-blue-200 bg-white text-blue-700 hover:border-blue-300 hover:bg-blue-50'
-                  }`}
+                  className={`inline-flex h-11 min-w-[52px] items-center justify-center rounded-lg border px-4 text-sm font-bold shadow-sm transition ${currentPage === page
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-blue-200 bg-white text-blue-700 hover:border-blue-300 hover:bg-blue-50'
+                    }`}
                 >
                   {page}
                 </button>
