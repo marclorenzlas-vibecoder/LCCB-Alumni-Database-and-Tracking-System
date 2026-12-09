@@ -12,12 +12,48 @@ import UserLayout from './UserLayout';
 import { IMAGE_BASE_URL } from '../config/apiBaseUrl';
 import { toast } from 'react-toastify';
 import CardSkeleton from './CardSkeleton';
+import { groupSectionDefinitions } from '../config/groupSections';
+
+const normalizeProgramKey = (value) => String(value || '').trim().toLowerCase();
 
 const Events = () => {
   const isTeacher = authService.isTeacher();
   const [isBatchOfficer, setIsBatchOfficer] = useState(() => authService.isBatchOfficer());
   const [officerBatch, setOfficerBatch] = useState(() => authService.getOfficerBatch());
+  const [officerProgram, setOfficerProgram] = useState(() => authService.getOfficerProgram());
   const canManageEvents = isTeacher || isBatchOfficer;
+
+  // Role-based program scope for event creation
+  const staffScope = useMemo(() => (isTeacher ? authService.getStaffScope() : null), [isTeacher]);
+  const isScopedStaff = Boolean(isTeacher && staffScope && !staffScope.isSystemWide);
+  const staffAllowedPrograms = useMemo(
+    () => (isScopedStaff && Array.isArray(staffScope?.allowedPrograms) ? staffScope.allowedPrograms : []),
+    [isScopedStaff, staffScope]
+  );
+  const isOfficerOnly = !isTeacher && isBatchOfficer;
+  const lockedEventProgram = isScopedStaff && staffAllowedPrograms.length === 1
+    ? staffAllowedPrograms[0]
+    : (isOfficerOnly ? (officerProgram || '') : '');
+  const canPickAllPrograms = isTeacher && !isScopedStaff;
+
+  const getDefaultProgram = useCallback(() => {
+    if (lockedEventProgram) return lockedEventProgram;
+    if (canPickAllPrograms) return 'all';
+    return staffAllowedPrograms[0] || officerProgram || '';
+  }, [lockedEventProgram, canPickAllPrograms, staffAllowedPrograms, officerProgram]);
+
+  const eventProgramGroups = useMemo(() => {
+    if (isScopedStaff) {
+      return [{ title: 'Assigned Programs', items: staffAllowedPrograms.map((p) => ({ value: p, label: p })) }];
+    }
+    if (isOfficerOnly) {
+      return officerProgram ? [{ title: 'Your Program', items: [{ value: officerProgram, label: officerProgram }] }] : [];
+    }
+    return groupSectionDefinitions.map((section) => ({
+      title: section.title,
+      items: (section.items || []).map((item) => ({ value: item.value, label: item.label }))
+    }));
+  }, [isScopedStaff, staffAllowedPrograms, isOfficerOnly, officerProgram]);
 
   useEffect(() => {
     if (!isTeacher) {
@@ -27,6 +63,7 @@ const Events = () => {
           if (res?.isOfficer) {
             setIsBatchOfficer(true);
             const batchVal = res.officer?.batch || res.officer?.alumni?.batch;
+            if (res.officer?.program) setOfficerProgram(String(res.officer.program));
             if (batchVal) {
               setOfficerBatch(String(batchVal));
               try {
@@ -54,12 +91,16 @@ const Events = () => {
   }, [isTeacher, officerBatch]);
 
   const canManageEventForCard = useCallback((event) => {
-    if (isTeacher) return true;
+    if (isTeacher) {
+      if (!isScopedStaff) return true;
+      const eventProgram = normalizeProgramKey(event?.target_program);
+      return Boolean(eventProgram) && staffAllowedPrograms.some((p) => normalizeProgramKey(p) === eventProgram);
+    }
     if (isBatchOfficer && officerBatch && String(event?.target_batch) === String(officerBatch)) {
-      return true;
+      return Boolean(officerProgram) && normalizeProgramKey(event?.target_program) === normalizeProgramKey(officerProgram);
     }
     return false;
-  }, [isTeacher, isBatchOfficer, officerBatch]);
+  }, [isTeacher, isScopedStaff, staffAllowedPrograms, isBatchOfficer, officerBatch, officerProgram]);
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -68,7 +109,7 @@ const Events = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [newEvent, setNewEvent] = useState(() => {
     const def = (!isTeacher && authService.getOfficerBatch()) ? String(authService.getOfficerBatch()) : 'all';
-    return { name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: def, targetBatch: def };
+    return { name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: def, targetBatch: def, targetProgram: 'all' };
   });
 
   useEffect(() => {
@@ -92,7 +133,8 @@ const Events = () => {
       image: null,
       sendNotification: false,
       notifyBatch: def,
-      targetBatch: def
+      targetBatch: def,
+      targetProgram: getDefaultProgram()
     });
     setShowEventModal(true);
   };
@@ -130,6 +172,37 @@ const Events = () => {
   const batchMenuRef = useRef(null);
   const statusMenuRef = useRef(null);
   const sortMenuRef = useRef(null);
+  const [selectedProgramFilter, setSelectedProgramFilter] = useState('');
+  const [showProgramMenu, setShowProgramMenu] = useState(false);
+  const programMenuRef = useRef(null);
+
+  const programFilterSections = useMemo(() => ([
+    {
+      key: 'EVENT_PROGRAM_BASE',
+      title: '',
+      items: [
+        { value: '', label: 'All Programs' }
+      ]
+    },
+    ...groupSectionDefinitions.map((section) => ({
+      key: `event-program-${section.key}`,
+      title: section.title,
+      gridClassName: section.gridClassName || 'grid gap-2 sm:grid-cols-2',
+      items: (section.items || []).map((item) => ({ value: item.value, label: item.label }))
+    }))
+  ]), []);
+
+  const programFilterLabel = selectedProgramFilter || 'All Programs';
+
+  const setOnlyProgramMenuOpen = (valueOrUpdater) => {
+    const nextIsOpen = typeof valueOrUpdater === 'function' ? valueOrUpdater(showProgramMenu) : valueOrUpdater;
+    setShowProgramMenu(nextIsOpen);
+    if (nextIsOpen) {
+      setShowBatchMenu(false);
+      setShowStatusMenu(false);
+      setShowSortMenu(false);
+    }
+  };
 
   const eventTargetBatches = useMemo(() => {
     const batches = new Set();
@@ -212,18 +285,18 @@ const Events = () => {
   };
 
   useEffect(() => {
-    if (!showBatchMenu && !showStatusMenu && !showSortMenu) return undefined;
+    if (!showBatchMenu && !showStatusMenu && !showSortMenu && !showProgramMenu) return undefined;
 
     const handlePointerDown = (event) => {
       const clickInsideBatch = batchMenuRef.current && batchMenuRef.current.contains(event.target);
       const clickInsideStatus = statusMenuRef.current && statusMenuRef.current.contains(event.target);
       const clickInsideSort = sortMenuRef.current && sortMenuRef.current.contains(event.target);
+      const clickInsideProgram = programMenuRef.current && programMenuRef.current.contains(event.target);
 
-      if (!clickInsideBatch && !clickInsideStatus && !clickInsideSort) {
-        setShowBatchMenu(false);
-        setShowStatusMenu(false);
-        setShowSortMenu(false);
-      }
+      if (!clickInsideBatch) setShowBatchMenu(false);
+      if (!clickInsideStatus) setShowStatusMenu(false);
+      if (!clickInsideSort) setShowSortMenu(false);
+      if (!clickInsideProgram) setShowProgramMenu(false);
     };
 
     const handleEscape = (event) => {
@@ -231,6 +304,7 @@ const Events = () => {
         setShowBatchMenu(false);
         setShowStatusMenu(false);
         setShowSortMenu(false);
+        setShowProgramMenu(false);
       }
     };
 
@@ -241,7 +315,7 @@ const Events = () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [showBatchMenu, showStatusMenu, showSortMenu]);
+  }, [showBatchMenu, showStatusMenu, showSortMenu, showProgramMenu]);
 
   useEffect(() => {
     loadEvents(true);
@@ -299,6 +373,11 @@ const Events = () => {
   const handleAddEvent = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
+    const effectiveProgram = lockedEventProgram || newEvent.targetProgram || '';
+    if (!canPickAllPrograms && (!effectiveProgram || effectiveProgram === 'all')) {
+      toast.error('Please select a program within your assigned scope.');
+      return;
+    }
     setIsSubmitting(true);
     try {
       let payload;
@@ -314,6 +393,7 @@ const Events = () => {
           fd.append('notifyBatch', newEvent.notifyBatch || 'all');
         }
         fd.append('targetBatch', newEvent.targetBatch || 'all');
+        fd.append('targetProgram', effectiveProgram || 'all');
         fd.append('image', newEvent.image);
         payload = fd;
       } else {
@@ -324,7 +404,8 @@ const Events = () => {
           location: newEvent.location,
           sendNotification: newEvent.sendNotification,
           notifyBatch: newEvent.notifyBatch,
-          targetBatch: newEvent.targetBatch
+          targetBatch: newEvent.targetBatch,
+          targetProgram: effectiveProgram || 'all'
         };
       }
       
@@ -345,7 +426,7 @@ const Events = () => {
       setShowEventModal(false);
       setEditingId(null);
       const defBatch = getDefaultBatch();
-      setNewEvent({ name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: defBatch, targetBatch: defBatch });
+      setNewEvent({ name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: defBatch, targetBatch: defBatch, targetProgram: getDefaultProgram() });
       setIsUpcomingEventsExpanded(true);
       setIsCurrentEventsExpanded(true);
       setIsPastEventsExpanded(false);
@@ -373,7 +454,8 @@ const Events = () => {
       image: null,
       sendNotification: false,
       notifyBatch: eventBatch,
-      targetBatch: eventBatch
+      targetBatch: eventBatch,
+      targetProgram: lockedEventProgram || event.target_program || (canPickAllPrograms ? 'all' : getDefaultProgram())
     });
     setShowEventModal(true);
   };
@@ -453,8 +535,12 @@ const Events = () => {
       (selectedBatchFilter === 'open' && !event.target_batch) ||
       String(event.target_batch || '') === selectedBatchFilter;
 
-    return matchesSearch && matchesBatch;
-  }, [searchTerm, selectedBatchFilter]);
+    const matchesProgram =
+      selectedProgramFilter === '' ||
+      normalizeProgramKey(event.target_program) === normalizeProgramKey(selectedProgramFilter);
+
+    return matchesSearch && matchesBatch && matchesProgram;
+  }, [searchTerm, selectedBatchFilter, selectedProgramFilter]);
 
   const sortEvents = useCallback((eventList) => [...eventList].sort((a, b) => {
     switch (sortBy) {
@@ -534,6 +620,7 @@ const Events = () => {
   const clearFilters = () => {
     setSearchTerm('');
     setSelectedBatchFilter('');
+    setSelectedProgramFilter('');
     setSelectedStatus('');
     setSortBy('date');
     setPastEventsVisibleCount(10);
@@ -660,6 +747,35 @@ const Events = () => {
 
             <div className="hidden md:block">
               <FilterMenu
+                menuRef={programMenuRef}
+                isOpen={showProgramMenu}
+                setIsOpen={setOnlyProgramMenuOpen}
+                buttonLabel="All Programs"
+                selectedLabel={programFilterLabel}
+                selectedValue={selectedProgramFilter}
+                icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                sections={programFilterSections}
+                onSelect={(value) => {
+                  setSelectedProgramFilter(value);
+                  setShowProgramMenu(false);
+                }}
+                panelTitle="Program"
+                panelWidthClass="w-80 sm:w-96"
+                alignClass="right-0"
+              />
+            </div>
+            <MobileFilterButton
+              buttonLabel="All Programs"
+              selectedLabel={programFilterLabel}
+              selectedValue={selectedProgramFilter}
+              icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+              sections={programFilterSections}
+              onSelect={(value) => setSelectedProgramFilter(value)}
+              panelTitle="Program"
+            />
+
+            <div className="hidden md:block">
+              <FilterMenu
                 menuRef={statusMenuRef}
                 isOpen={showStatusMenu}
                 setIsOpen={setOnlyStatusMenuOpen}
@@ -716,7 +832,7 @@ const Events = () => {
               panelTitle="Sort By"
             />
 
-            {(selectedBatchFilter || selectedStatus) && (
+            {(selectedBatchFilter || selectedProgramFilter || selectedStatus) && (
               <button
                 onClick={clearFilters}
                 className="inline-flex h-[42px] items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 text-sm font-medium text-red-700 shadow-sm transition hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-red-200"
@@ -787,7 +903,7 @@ const Events = () => {
                         <EventCard
                           key={event.id}
                           event={event}
-                          isAdmin={isTeacher}
+                          isAdmin={isTeacher && canManageEventForCard(event)}
                           isAlumniOwner={!isTeacher && canManageEventForCard(event)}
                           handleEditEvent={handleEditEvent}
                           handleDeleteEvent={handleDeleteEvent}
@@ -835,7 +951,7 @@ const Events = () => {
                           <EventCard
                           key={event.id}
                           event={event}
-                          isAdmin={isTeacher}
+                          isAdmin={isTeacher && canManageEventForCard(event)}
                           isAlumniOwner={!isTeacher && canManageEventForCard(event)}
                           handleEditEvent={handleEditEvent}
                           handleDeleteEvent={handleDeleteEvent}
@@ -887,7 +1003,7 @@ const Events = () => {
                         >
                           <EventCard
                     event={event}
-                    isAdmin={isTeacher}
+                    isAdmin={isTeacher && canManageEventForCard(event)}
                     isAlumniOwner={!isTeacher && canManageEventForCard(event)}
                     handleEditEvent={handleEditEvent}
                     handleDeleteEvent={handleDeleteEvent}
@@ -951,7 +1067,7 @@ const Events = () => {
                 >
                   <EventCard
                     event={event}
-                    isAdmin={isTeacher}
+                    isAdmin={isTeacher && canManageEventForCard(event)}
                     isAlumniOwner={!isTeacher && canManageEventForCard(event)}
                     handleEditEvent={handleEditEvent}
                     handleDeleteEvent={handleDeleteEvent}
@@ -1179,6 +1295,48 @@ const Events = () => {
                   </p>
                 </div>
 
+                <div className="sm:col-span-2">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-medium text-gray-700">
+                      Restrict Attendance to Program
+                    </label>
+                    {lockedEventProgram && (
+                      <span className="text-xs font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
+                        Fixed to {lockedEventProgram}
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    value={lockedEventProgram || newEvent.targetProgram || ''}
+                    onChange={(e) => setNewEvent(prev => ({ ...prev, targetProgram: e.target.value }))}
+                    disabled={Boolean(lockedEventProgram)}
+                    className={`app-select ${lockedEventProgram ? 'bg-gray-100 text-gray-700 cursor-not-allowed border-gray-300 opacity-90' : ''}`}
+                  >
+                    {canPickAllPrograms ? (
+                      <option value="all">Open to All Programs</option>
+                    ) : (
+                      !lockedEventProgram && <option value="" disabled>Select a program</option>
+                    )}
+                    {lockedEventProgram && !eventProgramGroups.some((g) => g.items.some((i) => i.value === lockedEventProgram)) && (
+                      <option value={lockedEventProgram}>{lockedEventProgram}</option>
+                    )}
+                    {eventProgramGroups.map((group) => (
+                      <optgroup key={`prog-group-${group.title}`} label={group.title}>
+                        {group.items.map((item) => (
+                          <option key={`prog-${item.value}`} value={item.value}>{item.label}</option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {lockedEventProgram
+                      ? `Events you create are restricted to ${lockedEventProgram}. Other programs can view the event but cannot join.`
+                      : (newEvent.targetProgram || 'all') === 'all'
+                        ? 'Alumni from all programs can join this event.'
+                        : `Only ${newEvent.targetProgram} alumni can join. Others can view but not register.`}
+                  </p>
+                </div>
+
                 <div className="flex justify-end gap-3 pt-4 border-t border-gray-200">
                   <button
                     type="button"
@@ -1187,7 +1345,7 @@ const Events = () => {
                       setShowEventModal(false);
                       setEditingId(null);
                       const defBatch = getDefaultBatch();
-                      setNewEvent({ name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: defBatch, targetBatch: defBatch });
+                      setNewEvent({ name: '', description: '', date: '', location: '', image: null, sendNotification: false, notifyBatch: defBatch, targetBatch: defBatch, targetProgram: getDefaultProgram() });
                     }}
                     className="app-secondary-button disabled:opacity-50 disabled:cursor-not-allowed"
                   >
@@ -1422,14 +1580,28 @@ const EventCard = ({ event, isAdmin, isAlumniOwner, handleEditEvent, handleDelet
                 {event.location}
               </div>
             )}
-            {event.target_batch && (
-              <div className="flex items-center text-amber-600">
+            <div className="flex items-center text-indigo-600">
+              <svg className="h-4 w-4 mr-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m2 10 10-5 10 5-10 5-10-5z" />
+                <path d="M6 12v5c3.5 2 8.5 2 12 0v-5" />
+                <path d="M22 10v6" />
+              </svg>
+              <span className="truncate" title={event.target_program || 'All Programs'}>
+                {event.target_program ? `${event.target_program} Only` : 'All Programs'}
+              </span>
+            </div>
+            <div className="flex items-center text-amber-600">
+              {event.target_batch ? (
                 <svg className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                 </svg>
-                Batch {event.target_batch} Only
-              </div>
-            )}
+              ) : (
+                <svg className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2m16 0v-2a4 4 0 00-3-3.87M14 3.13a4 4 0 010 7.75M10 7a4 4 0 11-8 0 4 4 0 018 0z" />
+                </svg>
+              )}
+              {event.target_batch ? `Batch ${event.target_batch} Only` : 'All Batches'}
+            </div>
           </div>
           <div className="flex gap-2 pt-3 border-t border-gray-100 mt-1">
             <button

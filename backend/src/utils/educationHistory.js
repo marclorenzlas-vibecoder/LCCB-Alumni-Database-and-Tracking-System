@@ -46,6 +46,7 @@ function parseEducationHistory(rawEducationHistory) {
   return parsed
     .map((entry) => {
       const normalizedLevel = normalizeLevel(entry?.level);
+      const program = entry?.program ? String(entry.program).trim() : null;
       const batch = Number.parseInt(entry?.batch, 10);
       const graduationYear = Number.parseInt(entry?.graduationYear ?? entry?.graduation_year, 10);
 
@@ -53,6 +54,7 @@ function parseEducationHistory(rawEducationHistory) {
 
       return {
         level: normalizedLevel,
+        program: program || null,
         batch: Number.isNaN(batch) ? null : batch,
         graduationYear: Number.isNaN(graduationYear) ? null : graduationYear
       };
@@ -61,14 +63,30 @@ function parseEducationHistory(rawEducationHistory) {
 }
 
 function getEducationHistoryWithFallback(alumniLike, history = []) {
+  const alumniLevel = alumniLike ? normalizeLevel(alumniLike.level) : null;
+  const alumniCourse = alumniLike?.course ? String(alumniLike.course).trim() : null;
+
   if (Array.isArray(history) && history.length > 0) {
-    return history;
+    return history.map((entry) => {
+      if (entry.program) return entry;
+      const inferredProgram =
+        (alumniLevel && entry.level === alumniLevel && alumniCourse)
+          ? alumniCourse
+          : entry.level === 'SENIOR_HIGH'
+            ? 'Senior High School'
+            : entry.level === 'NIGHT_HIGH'
+              ? 'Night High'
+              : null;
+      return {
+        ...entry,
+        program: inferredProgram
+      };
+    });
   }
 
   if (!alumniLike) return [];
 
-  const level = normalizeLevel(alumniLike.level);
-  if (!level) return [];
+  if (!alumniLevel) return [];
 
   const batch = Number.parseInt(alumniLike.batch, 10);
   const graduationYear = Number.parseInt(
@@ -77,12 +95,15 @@ function getEducationHistoryWithFallback(alumniLike, history = []) {
   );
 
   return [{
-    level,
+    level: alumniLevel,
+    program: alumniCourse || (alumniLevel === 'SENIOR_HIGH' ? 'Senior High School' : null),
     batch: Number.isNaN(batch) ? null : batch,
     graduationYear: Number.isNaN(graduationYear) ? null : graduationYear,
     graduation_year: Number.isNaN(graduationYear) ? null : graduationYear
   }];
 }
+
+let educationHistoryBootstrapped = false;
 
 async function ensureEducationHistoryTable(prisma) {
   await prisma.$executeRawUnsafe(`
@@ -98,8 +119,66 @@ async function ensureEducationHistoryTable(prisma) {
     );
   `);
   await prisma.$executeRawUnsafe(`
+    ALTER TABLE alumni_education_history ADD COLUMN IF NOT EXISTS program VARCHAR(255);
+  `);
+  await prisma.$executeRawUnsafe(`
     CREATE INDEX IF NOT EXISTS idx_alumni_education_history_alumni_id ON alumni_education_history(alumni_id);
   `);
+
+  if (!educationHistoryBootstrapped) {
+    educationHistoryBootstrapped = true;
+    try {
+      // 1. Seed missing education_history rows for alumni who have level on alumni table but zero history rows
+      await prisma.$executeRawUnsafe(`
+        INSERT INTO alumni_education_history (alumni_id, level, program, batch, graduation_year)
+        SELECT
+          a.id,
+          CASE
+            WHEN a.level::text = 'HIGH_SCHOOL' THEN 'INTEGRATED_SCHOOL'
+            WHEN a.level::text = 'SENIOR_HIGH_SCHOOL' THEN 'SENIOR_HIGH'
+            ELSE a.level::text
+          END,
+          NULLIF(TRIM(a.course), ''),
+          a.batch,
+          a.graduation_year
+        FROM alumni a
+        WHERE a.level IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM alumni_education_history eh WHERE eh.alumni_id = a.id
+          )
+      `);
+
+      // 2. Backfill NULL program on matching level rows from alumni.course
+      await prisma.$executeRawUnsafe(`
+        UPDATE alumni_education_history eh
+        SET program = TRIM(a.course)
+        FROM alumni a
+        WHERE eh.alumni_id = a.id
+          AND (eh.program IS NULL OR TRIM(eh.program) = '')
+          AND a.course IS NOT NULL
+          AND TRIM(a.course) <> ''
+          AND (
+            eh.level = a.level::text
+            OR (a.level::text = 'HIGH_SCHOOL' AND eh.level = 'INTEGRATED_SCHOOL')
+            OR (a.level::text = 'SENIOR_HIGH_SCHOOL' AND eh.level = 'SENIOR_HIGH')
+          )
+      `);
+
+      // 3. Backfill standard level-based program labels where still NULL
+      await prisma.$executeRawUnsafe(`
+        UPDATE alumni_education_history
+        SET program = 'Senior High School'
+        WHERE level = 'SENIOR_HIGH' AND (program IS NULL OR TRIM(program) = '')
+      `);
+      await prisma.$executeRawUnsafe(`
+        UPDATE alumni_education_history
+        SET program = 'Night High'
+        WHERE level = 'NIGHT_HIGH' AND (program IS NULL OR TRIM(program) = '')
+      `);
+    } catch (err) {
+      console.warn('Could not backfill alumni_education_history programs:', err?.message || err);
+    }
+  }
 }
 
 async function getEducationHistoryByAlumniIds(prisma, alumniIds) {
@@ -109,7 +188,7 @@ async function getEducationHistoryByAlumniIds(prisma, alumniIds) {
 
   const rows = await prisma.$queryRawUnsafe(
     `
-      SELECT id, alumni_id, level, batch, graduation_year
+      SELECT id, alumni_id, level, program, batch, graduation_year
       FROM alumni_education_history
       WHERE alumni_id IN (${alumniIds.map((_, i) => '$' + (i + 1)).join(',')})
       ORDER BY alumni_id ASC, graduation_year ASC, batch ASC, id ASC
@@ -123,6 +202,7 @@ async function getEducationHistoryByAlumniIds(prisma, alumniIds) {
     list.push({
       id: row.id,
       level: row.level,
+      program: row.program || null,
       batch: row.batch,
       graduationYear: row.graduation_year,
       graduation_year: row.graduation_year
@@ -141,8 +221,8 @@ async function replaceEducationHistory(prisma, alumniId, entries) {
 
     for (const entry of entries) {
       await tx.$executeRaw`
-        INSERT INTO alumni_education_history (alumni_id, level, batch, graduation_year)
-        VALUES (${alumniId}, ${entry.level}, ${entry.batch}, ${entry.graduationYear})
+        INSERT INTO alumni_education_history (alumni_id, level, program, batch, graduation_year)
+        VALUES (${alumniId}, ${entry.level}, ${entry.program || null}, ${entry.batch}, ${entry.graduationYear})
       `;
     }
   });

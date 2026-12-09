@@ -23,6 +23,13 @@ const {
 const router = express.Router();
 const prisma = require('../config/prisma');
 const { getProfileCooldownStatus } = require('../utils/profileCooldownHelper');
+const {
+  resolveStaffScope,
+  isStaffUser,
+  getRequestStaffScope,
+  doesRegistrationMatchScope,
+  getScopedAlumniIdSet
+} = require('../utils/staffScope');
 
 const uploadsDir = path.join(__dirname, '../../uploads/profiles');
 if (!fs.existsSync(uploadsDir)) {
@@ -316,14 +323,21 @@ router.post('/login', loginLimiter, async (req, res) => {
   }
 });
 
-// Teacher (Admin) register route - Admin only
+// Teacher (Admin) register route - Alumni Office (system-wide) only
 router.post('/register-teacher', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (!callerScope?.isSystemWide) {
+      return res.status(403).json({
+        error: 'Only the Alumni Office account can create or manage staff/program head accounts.'
+      });
+    }
+
     // Support both JSON and form-urlencoded submissions
     const username = req.body.username || req.body.fullName;
     const email = req.body.email;
     const password = req.body.password;
-    const department = req.body.department || null;
+    const department = req.body.department || 'ALUMNI_OFFICE';
 
     if (!username || !email || !password) {
       // If request expects HTML (came from form), return simple HTML
@@ -358,10 +372,18 @@ router.post('/register-teacher', teacherAuthMiddleware, async (req, res) => {
   }
 });
 
-// Get all teachers - Authenticated users
+// Get all teachers - Authenticated users (scoped staff only see their own account; Alumni Office sees all)
 router.get('/teachers', authMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    const whereClause =
+      callerScope && !callerScope.isSystemWide && req.user?.email
+        ? { email: String(req.user.email).trim().toLowerCase() }
+        : undefined;
+
     const teachers = await prisma.teacher.findMany({
+      where: whereClause,
+      orderBy: [{ id: 'asc' }],
       select: {
         id: true,
         email: true,
@@ -370,28 +392,39 @@ router.get('/teachers', authMiddleware, async (req, res) => {
         created_at: true
       }
     });
-    // Map created_at to createdAt for frontend consistency
-    res.json(teachers.map(t => ({
-      id: t.id,
-      email: t.email,
-      username: t.username,
-      department: t.department,
-      createdAt: t.created_at,
-      role: 'ADMIN'
-    })));
+    // Map created_at to createdAt and attach resolved staffScope for frontend
+    res.json(teachers.map(t => {
+      const scope = resolveStaffScope(t.department);
+      return {
+        id: t.id,
+        email: t.email,
+        username: t.username,
+        department: t.department || 'ALUMNI_OFFICE',
+        staffScope: scope,
+        createdAt: t.created_at,
+        role: scope.roleTitle || 'ADMIN'
+      };
+    }));
   } catch (error) {
     console.error('Error fetching teachers:', error);
     res.status(500).json({ error: 'Failed to fetch teachers' });
   }
 });
 
-// Update teacher - Admin only
+// Update teacher - Alumni Office only
 router.put('/teachers/:id', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (!callerScope?.isSystemWide) {
+      return res.status(403).json({
+        error: 'Only the Alumni Office account can edit staff/program head accounts.'
+      });
+    }
+
     const { id } = req.params;
     const username = typeof req.body.username === 'string' ? req.body.username.trim() : '';
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const department = typeof req.body.department === 'string' ? req.body.department.trim() : null;
+    const department = typeof req.body.department === 'string' ? req.body.department.trim() : 'ALUMNI_OFFICE';
     const password = typeof req.body.password === 'string' ? req.body.password : '';
 
     if (!username || !email) {
@@ -413,11 +446,13 @@ router.put('/teachers/:id', teacherAuthMiddleware, async (req, res) => {
     const updateData = {
       username,
       email,
-      department: department || null
+      department: department || 'ALUMNI_OFFICE'
     };
 
+    let hashedPwd = null;
     if (password && password.trim()) {
-      updateData.password = await bcrypt.hash(password, 10);
+      hashedPwd = await bcrypt.hash(password, 10);
+      updateData.password = hashedPwd;
     }
 
     const teacher = await prisma.teacher.update({
@@ -425,29 +460,41 @@ router.put('/teachers/:id', teacherAuthMiddleware, async (req, res) => {
       data: updateData
     });
 
+    // Keep linked user record synced
+    await prisma.user.updateMany({
+      where: { email: oldTeacher.email },
+      data: {
+        email,
+        username,
+        ...(hashedPwd ? { password: hashedPwd } : {})
+      }
+    }).catch(() => {});
+
     await recordActivity({
       req,
       action: 'UPDATE',
       entityType: 'teacher',
       entityId: teacher.id,
       entityLabel: teacher.email,
-      summary: `Updated teacher account "${teacher.email}"`,
+      summary: `Updated staff account "${teacher.email}" (${resolveStaffScope(teacher.department).roleTitle})`,
       details: {
         changes: buildChangeSet(oldTeacher, teacher, [
           { key: 'username', label: 'Username' },
           { key: 'email', label: 'Email' },
-          { key: 'department', label: 'Department' }
+          { key: 'department', label: 'Department / Access Scope' }
         ]).concat(password && password.trim() ? [{ field: 'Password', from: 'Unchanged', to: 'Changed' }] : [])
       }
     });
 
+    const scope = resolveStaffScope(teacher.department);
     res.json({
       id: teacher.id,
       email: teacher.email,
       username: teacher.username,
       department: teacher.department,
+      staffScope: scope,
       createdAt: teacher.created_at,
-      role: 'ADMIN'
+      role: scope.roleTitle || 'ADMIN'
     });
   } catch (error) {
     console.error('Error updating teacher:', error);
@@ -455,9 +502,15 @@ router.put('/teachers/:id', teacherAuthMiddleware, async (req, res) => {
   }
 });
 
-// Delete teacher - Admin only
+// Delete teacher - Alumni Office only
 router.delete('/teachers/:id', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (!callerScope?.isSystemWide) {
+      return res.status(403).json({
+        error: 'Only the Alumni Office account can delete staff/program head accounts.'
+      });
+    }
     const { id } = req.params;
     const teacher = await prisma.teacher.findUnique({
       where: { id: parseInt(id) }
@@ -533,12 +586,17 @@ router.get('/verify-student-id/:studentId', async (req, res) => {
   }
 });
 
-// Get pending registrations - Admin only
+// Get pending registrations - Admin / Scoped Program Head
 router.get('/pending-registrations', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
     const { getPendingRegistrations } = require('../services/authService');
     const pending = await getPendingRegistrations();
-    res.json(pending);
+    const filtered =
+      callerScope && !callerScope.isSystemWide
+        ? pending.filter((row) => doesRegistrationMatchScope(row, callerScope))
+        : pending;
+    res.json(filtered);
   } catch (error) {
     console.error('Error fetching pending registrations:', error);
     res.status(500).json({ error: 'Failed to fetch pending registrations' });
@@ -595,9 +653,23 @@ router.get('/pending-status', authMiddleware, async (req, res) => {
   }
 });
 
-// Approve registration - Admin only
+// Approve registration - Admin / Scoped Program Head
 router.post('/approve-registration/:id', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (callerScope && !callerScope.isSystemWide) {
+      const targetPending = await prisma.pending_registration.findUnique({
+        where: { id: parseInt(req.params.id, 10) }
+      });
+      if (!targetPending) {
+        return res.status(404).json({ error: 'Pending registration not found' });
+      }
+      if (!doesRegistrationMatchScope(targetPending, callerScope)) {
+        return res.status(403).json({
+          error: `Access denied. Your role (${callerScope.roleTitle}) can only approve registrations for ${callerScope.scopeLabel}.`
+        });
+      }
+    }
     const { approveRegistration } = require('../services/authService');
     const result = await approveRegistration(parseInt(req.params.id));
     await recordActivity({
@@ -636,8 +708,17 @@ router.post('/reject-registration/:id', teacherAuthMiddleware, async (req, res) 
     
     const pendingRegistration = await prisma.pending_registration.findUnique({
       where: { id: parseInt(req.params.id) },
-      select: { id: true, email: true, username: true }
+      select: { id: true, email: true, username: true, level: true, course: true }
     });
+
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (callerScope && !callerScope.isSystemWide && pendingRegistration) {
+      if (!doesRegistrationMatchScope(pendingRegistration, callerScope)) {
+        return res.status(403).json({
+          error: `Access denied. Your role (${callerScope.roleTitle}) can only reject registrations for ${callerScope.scopeLabel}.`
+        });
+      }
+    }
 
     const result = await rejectRegistration(parseInt(req.params.id), reason);
     await recordActivity({
@@ -963,11 +1044,15 @@ router.get('/profile/:id', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'You can only view your own profile' });
     }
     
-    // Check if user is a teacher or regular user
-    const teacher = await prisma.teacher.findUnique({
-      where: { id: userId }
-    });
-    
+    // Check if caller is a staff/teacher account before querying prisma.teacher (avoids ID collision with regular users)
+    const callerIsStaff = isStaffUser(req.user);
+    const teacher = callerIsStaff
+      ? (await prisma.teacher.findUnique({ where: { id: userId } })) ||
+        (req.user?.email
+          ? await prisma.teacher.findUnique({ where: { email: String(req.user.email).trim().toLowerCase() } })
+          : null)
+      : null;
+
     const user = teacher || await prisma.user.findUnique({
       where: { id: userId }
     });
@@ -1000,13 +1085,16 @@ router.get('/profile/:id', authMiddleware, async (req, res) => {
     }
     
     const role = teacher ? 'TEACHER' : (user.role || 'ALUMNI');
+    const effectiveDepartment = teacher ? (teacher.department || 'ALUMNI_OFFICE') : (user.department || null);
+    const staffScope = teacher || callerIsStaff ? resolveStaffScope(effectiveDepartment) : null;
     const alumniCoords = alumni?.id ? await getAlumniCoords(alumni.id) : { locationLat: null, locationLng: null };
     
     res.json({
       id: user.id,
       username: user.username,
       email: user.email,
-      department: user.department || null,
+      department: effectiveDepartment,
+      staffScope,
       profile_image: user.profile_image,
       role: role,
       teacherRole: teacher ? (teacher.role || 'TEACHER') : null,
@@ -1083,7 +1171,7 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
     if (lastName !== undefined) submittedFields.lastName = lastName;
     if (studentId !== undefined) submittedFields.studentId = studentId;
     if (level !== undefined) submittedFields.level = level;
-    if (course !== undefined) submittedFields.course = course;
+    // Program (course) is exempt from the 30-day profile edit cooldown
     if (batch !== undefined) submittedFields.batch = batch;
     if (graduationYear !== undefined) submittedFields.graduationYear = graduationYear;
     if (currentPosition !== undefined) submittedFields.currentPosition = currentPosition;
@@ -1164,8 +1252,11 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
     // Run Cooldown Checks for Education History Levels
     const existingEduMap = {};
     if (existingAlumni?.id) {
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE alumni_education_history ADD COLUMN IF NOT EXISTS program VARCHAR(255)`
+      ).catch(() => {});
       const rows = await prisma.$queryRawUnsafe(
-        `SELECT level, batch, graduation_year FROM alumni_education_history WHERE alumni_id = $1`,
+        `SELECT level, program, batch, graduation_year FROM alumni_education_history WHERE alumni_id = $1`,
         existingAlumni.id
       );
       for (const row of rows) {
@@ -1197,6 +1288,7 @@ router.put('/profile/:id', authMiddleware, upload.single('profileImage'), async 
           if (oldEntry) {
             finalEduHistory.push({
               level: lvl,
+              program: newEntry?.program ?? oldEntry.program ?? null,
               batch: oldEntry.batch,
               graduationYear: oldEntry.graduation_year
             });
@@ -1920,10 +2012,35 @@ router.put('/notifications/:id/read', authMiddleware, async (req, res) => {
   }
 });
 
-// Get all users (Admin only)
+// Get all users (Alumni Office sees all; Program Heads / Deans / Principals see only their department's alumni)
 router.get('/all-users', teacherAuthMiddleware, async (req, res) => {
   try {
+    const callerScope = await getRequestStaffScope(req, prisma);
+    let whereClause = undefined;
+
+    if (callerScope && !callerScope.isSystemWide) {
+      const scopedAlumniIds = await getScopedAlumniIdSet(prisma, callerScope);
+      const idArray = scopedAlumniIds ? Array.from(scopedAlumniIds) : [];
+      if (idArray.length === 0) {
+        return res.json([]);
+      }
+      const scopedAlumni = await prisma.alumni.findMany({
+        where: { id: { in: idArray } },
+        select: { user_id: true, email: true }
+      });
+      const userIds = scopedAlumni.map((a) => a.user_id).filter(Boolean);
+      const emails = scopedAlumni.map((a) => a.email).filter(Boolean);
+      const orClauses = [];
+      if (userIds.length > 0) orClauses.push({ id: { in: userIds } });
+      if (emails.length > 0) orClauses.push({ email: { in: emails } });
+      if (orClauses.length === 0) {
+        return res.json([]);
+      }
+      whereClause = { OR: orClauses };
+    }
+
     const users = await prisma.user.findMany({
+      where: whereClause,
       select: {
         id: true,
         email: true,
@@ -1946,7 +2063,7 @@ router.get('/all-users', teacherAuthMiddleware, async (req, res) => {
   }
 });
 
-// Block/Unblock user (Admin only)
+// Block/Unblock user (Scoped to department for Program Heads / Deans / Principals)
 router.put('/users/:userId/block', teacherAuthMiddleware, async (req, res) => {
   try {
     const { userId } = req.params;
@@ -1954,11 +2071,34 @@ router.put('/users/:userId/block', teacherAuthMiddleware, async (req, res) => {
 
     // Prevent blocking teachers/admins
     const user = await prisma.user.findUnique({
-      where: { id: parseInt(userId) }
+      where: { id: parseInt(userId) },
+      include: { alumni: { select: { id: true } } }
     });
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
 
     if (user.role === 'TEACHER' || user.role === 'ADMIN') {
       return res.status(403).json({ error: 'Cannot block admin or teacher accounts' });
+    }
+
+    const callerScope = await getRequestStaffScope(req, prisma);
+    if (callerScope && !callerScope.isSystemWide) {
+      const scopedAlumniIds = await getScopedAlumniIdSet(prisma, callerScope);
+      let matchedAlumniId = user.alumni?.id || null;
+      if (!matchedAlumniId && user.email) {
+        const byEmail = await prisma.alumni.findFirst({
+          where: { email: user.email },
+          select: { id: true }
+        });
+        matchedAlumniId = byEmail?.id || null;
+      }
+      if (!matchedAlumniId || !scopedAlumniIds?.has(Number(matchedAlumniId))) {
+        return res.status(403).json({
+          error: `Access denied. Your role (${callerScope.roleTitle}) can only manage accounts in ${callerScope.scopeLabel}.`
+        });
+      }
     }
 
     const parsedUserId = parseInt(userId, 10);

@@ -370,7 +370,35 @@ const EventDetail = () => {
     !isEventPast();
 
   const userBatch = user?.alumni?.batch || null;
-  const isBatchRestricted = event?.target_batch && userBatch !== event.target_batch;
+  const normalizeProgramKey = (value) => String(value || "").trim().toLowerCase();
+  const userEducationHistory = Array.isArray(user?.alumni?.educationHistory)
+    ? user.alumni.educationHistory
+    : (Array.isArray(user?.educationHistory) ? user.educationHistory : []);
+  const userPrimaryProgram = user?.alumni?.course || "";
+  const eventBatchNum = event?.target_batch ? Number(event.target_batch) : null;
+  const eventProgramKey = normalizeProgramKey(event?.target_program);
+
+  // Everyone can view the event; only alumni matching the event's batch and/or program can join.
+  const isEligibleForEvent = (() => {
+    if (!eventBatchNum && !eventProgramKey) return true;
+    const entries = [
+      { batch: userBatch, program: userPrimaryProgram },
+      ...userEducationHistory.map((row) => ({
+        batch: row?.batch,
+        program: row?.program || row?.course || userPrimaryProgram,
+      })),
+    ];
+    return entries.some((entry) => {
+      const batchOk = !eventBatchNum || Number(entry.batch) === eventBatchNum;
+      const programOk = !eventProgramKey || normalizeProgramKey(entry.program) === eventProgramKey;
+      return batchOk && programOk;
+    });
+  })();
+  const isBatchRestricted = Boolean((eventBatchNum || eventProgramKey) && !isEligibleForEvent);
+  const eventAudienceLabel = [
+    event?.target_program || null,
+    eventBatchNum ? `Batch ${eventBatchNum}` : null,
+  ].filter(Boolean).join(" · ");
 
   if (loading) {
     return (
@@ -459,6 +487,11 @@ const EventDetail = () => {
                   ></span>
                   {status.label}
                 </span>
+                {eventAudienceLabel && (
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white/90 text-indigo-700">
+                    For {eventAudienceLabel}
+                  </span>
+                )}
               </div>
               <h1 className="text-2xl md:text-4xl font-bold text-white tracking-tight mb-2 drop-shadow-md">
                 {event.name}
@@ -807,17 +840,17 @@ const EventDetail = () => {
                         />
                       </svg>
                       <span className="text-sm font-semibold text-amber-800">
-                        Restricted to Batch {event.target_batch}
+                        Restricted to {eventAudienceLabel}
                       </span>
                     </div>
                     <p className="text-xs text-gray-500 mb-4">
-                      This event is only open to Batch {event.target_batch} alumni. Your batch does not match.
+                      This event is only open to {eventAudienceLabel} alumni. You can view the details, but you cannot join this event.
                     </p>
                     <button
                       disabled
                       className="w-full px-4 py-3 text-sm font-medium bg-gray-100 text-gray-400 rounded-lg cursor-not-allowed"
                     >
-                      Only Batch {event.target_batch} Can Join
+                      Only {eventAudienceLabel} Can Join
                     </button>
                   </div>
                 ) : (

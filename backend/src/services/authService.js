@@ -200,13 +200,30 @@ async function registerUser(userData) {
 
       console.log(`📢 Found ${adminUsers.length} admin users for notifications`);
 
-      // Also find teachers (faculty coordinators) and ensure they have user entries
+      // Also find teachers (faculty coordinators) and filter by department/program scope
+      const { resolveStaffScope, doesRegistrationMatchScope } = require('../utils/staffScope');
       const teachers = await prisma.teacher.findMany({
-        select: { id: true, email: true, username: true, password: true }
+        select: { id: true, email: true, username: true, department: true, password: true }
       });
-      console.log(`📢 Found ${teachers.length} teachers in teacher table`);
+      const teacherDeptByEmail = new Map(
+        teachers.map((t) => [String(t.email || '').trim().toLowerCase(), t.department])
+      );
+
+      // Filter already-loaded adminUsers by their teacher department scope (if mapped in teacher table)
+      const scopedAdminUsers = adminUsers.filter((u) => {
+        const em = String(u.email || '').trim().toLowerCase();
+        if (!teacherDeptByEmail.has(em)) return true; // standalone system-wide admin
+        const tScope = resolveStaffScope(teacherDeptByEmail.get(em));
+        return tScope.isSystemWide || doesRegistrationMatchScope({ level, course }, tScope);
+      });
+      adminUsers.length = 0;
+      adminUsers.push(...scopedAdminUsers);
 
       for (const teacher of teachers) {
+        const tScope = resolveStaffScope(teacher.department);
+        if (!tScope.isSystemWide && !doesRegistrationMatchScope({ level, course }, tScope)) {
+          continue;
+        }
         // Skip if this teacher email already has a user entry (avoids duplicates)
         const alreadyExists = adminUsers.some(u => u.email === teacher.email);
         if (alreadyExists) continue;
@@ -396,7 +413,12 @@ async function loginUser(email, password) {
         orderBy: { id: 'desc' }
       });
       if (officers.length > 0) {
-        officerRecord = officers.find(o => o.batch === user.alumni.batch) || officers[0];
+        const matched = officers.find(o => o.batch === user.alumni.batch) || officers[0];
+        officerRecord = {
+          ...matched,
+          program: matched.program || user.alumni.course || null,
+          is_overall_rep: false
+        };
         isOfficer = true;
       }
     }
@@ -407,6 +429,23 @@ async function loginUser(email, password) {
       process.env.JWT_SECRET || 'your-secret-key',
       { expiresIn: '24h' }
     );
+
+    let alumniEducationHistory = [];
+    if (user.alumni?.id) {
+      try {
+        const {
+          getEducationHistoryByAlumniIds,
+          getEducationHistoryWithFallback
+        } = require('../utils/educationHistory');
+        const historyMap = await getEducationHistoryByAlumniIds(prisma, [user.alumni.id]);
+        alumniEducationHistory = getEducationHistoryWithFallback(
+          user.alumni,
+          historyMap.get(user.alumni.id) || []
+        );
+      } catch (eduErr) {
+        console.warn('Could not load education history during login:', eduErr?.message || eduErr);
+      }
+    }
 
     return {
       token,
@@ -434,6 +473,8 @@ async function loginUser(email, password) {
           course: user.alumni.course,
           batch: user.alumni.batch,
           graduationYear: user.alumni.graduation_year || user.alumni.graduationYear,
+          educationHistory: alumniEducationHistory,
+          education_history: alumniEducationHistory,
           currentPosition: user.alumni.current_position,
           current_position: user.alumni.current_position,
           company: user.alumni.company,
@@ -485,16 +526,41 @@ module.exports = {
     if (!username || !email || !password) {
       throw new Error('Missing required fields');
     }
+    const { resolveStaffScope } = require('../utils/staffScope');
+    const normalizedEmail = normalizeEmail(email);
+    const normalizedDept = String(department || '').trim() || 'ALUMNI_OFFICE';
     try {
       const hashedPassword = await bcrypt.hash(password, 10);
       const teacher = await prisma.teacher.create({
         data: {
-          email,
+          email: normalizedEmail,
           username,
-          department,
+          department: normalizedDept,
           password: hashedPassword
         }
       });
+
+      // Ensure matching user row exists for notifications & activity tracking
+      await prisma.user.upsert({
+        where: { email: normalizedEmail },
+        update: {
+          username,
+          password: hashedPassword,
+          role: 'ADMIN',
+          approval_status: 'APPROVED',
+          is_active: true
+        },
+        create: {
+          email: normalizedEmail,
+          username,
+          password: hashedPassword,
+          role: 'ADMIN',
+          approval_status: 'APPROVED',
+          is_active: true
+        }
+      }).catch(() => {});
+
+      const staffScope = resolveStaffScope(teacher.department);
 
       return {
         teacher: {
@@ -502,6 +568,7 @@ module.exports = {
           email: teacher.email,
           username: teacher.username,
           department: teacher.department,
+          staffScope,
           role: 'TEACHER'
         }
       };
@@ -515,6 +582,7 @@ module.exports = {
   },
   loginTeacher: async (email, password) => {
     try {
+      const { resolveStaffScope } = require('../utils/staffScope');
       const normalizedEmail = normalizeEmail(email);
       console.log('🔐 Teacher login attempt:', normalizedEmail);
 
@@ -548,7 +616,9 @@ module.exports = {
       }
 
       const activeRecord = matched.record;
-      console.log(`✅ Teacher login successful via ${matched.kind} record:`, normalizedEmail);
+      const effectiveDepartment = teacherRecord?.department || activeRecord.department || 'ALUMNI_OFFICE';
+      const staffScope = resolveStaffScope(effectiveDepartment);
+      console.log(`✅ Teacher login successful via ${matched.kind} record:`, normalizedEmail, `(${staffScope.roleTitle})`);
 
       const teacherAlumni = await prisma.alumni.findFirst({
         where: { email: activeRecord.email }
@@ -557,7 +627,7 @@ module.exports = {
       const role = activeRecord.role && activeRecord.role.toUpperCase() === 'ADMIN' ? 'TEACHER' : (activeRecord.role || 'TEACHER');
 
       const token = jwt.sign(
-        { id: activeRecord.id, email: activeRecord.email, role },
+        { id: activeRecord.id, email: activeRecord.email, role, department: effectiveDepartment },
         process.env.JWT_SECRET || 'your-secret-key',
         { expiresIn: '24h' }
       );
@@ -567,7 +637,8 @@ module.exports = {
           id: activeRecord.id,
           email: activeRecord.email,
           username: activeRecord.username,
-          department: activeRecord.department,
+          department: effectiveDepartment,
+          staffScope,
           profile_image: activeRecord.profile_image,
           role,
           approval_status: 'APPROVED',

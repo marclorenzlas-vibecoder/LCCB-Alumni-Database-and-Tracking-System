@@ -418,10 +418,22 @@ const AlumniProfile = () => {
         type: 'Current Position'
       }
     ] : []),
-    education: isEducationHistoryPublic && profile.education && profile.education.length > 0 ? profile.education : (isEducationHistoryPublic ? [
+    education: isEducationHistoryPublic && profile.education && profile.education.length > 0
+      ? profile.education
+      : isEducationHistoryPublic && Array.isArray(profile.educationHistory || profile.education_history) && (profile.educationHistory || profile.education_history).length > 0
+        ? (profile.educationHistory || profile.education_history).map((entry, idx) => ({
+            id: String(entry.id || idx + 1),
+            institution: 'LCCB - La Consolacion College Bacolod',
+            degree: entry.program || profile.course || entry.level || 'Alumni Program',
+            startYear: (Number(entry.graduationYear || entry.graduation_year || entry.batch || profile.graduationYear || 2020)) - 4,
+            endYear: entry.graduationYear || entry.graduation_year || entry.batch || profile.graduationYear || 'N/A',
+            gpa: 'N/A',
+            achievements: []
+          }))
+        : (isEducationHistoryPublic ? [
       {
         id: '1',
-        institution: 'LCCB - La Consolacion College of Biñan',
+        institution: 'LCCB - La Consolacion College Bacolod',
         degree: profile.course || 'Bachelor of Science',
         startYear: (profile.graduationYear || 2020) - 4,
         endYear: profile.graduationYear || 2020,

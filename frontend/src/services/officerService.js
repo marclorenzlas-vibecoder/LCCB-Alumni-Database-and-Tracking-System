@@ -14,9 +14,14 @@ const getAuthHeaders = () => {
 };
 
 const officerService = {
-  // Get all officers for a specific batch
-  getOfficersByBatch: async (batch) => {
-    const response = await axios.get(`${API_URL}/batch/${batch}`);
+  // Get all officers for a specific batch (and optional program)
+  getOfficersByBatch: async (batch, program = '') => {
+    const params = new URLSearchParams();
+    if (program && String(program).trim()) {
+      params.append('program', String(program).trim());
+    }
+    const query = params.toString();
+    const response = await axios.get(`${API_URL}/batch/${batch}${query ? `?${query}` : ''}`);
     return response.data;
   },
 

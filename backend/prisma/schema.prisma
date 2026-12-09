@@ -255,6 +255,7 @@ model event {
   status            event_status?      @default(UPCOMING)
   notified_current  Boolean?           @default(false)
   target_batch      Int?
+  target_program    String?
   created_at        DateTime?          @default(now())
   updated_at        DateTime?          @default(now())
   event_attendance  event_attendance[]
@@ -430,18 +431,20 @@ enum pending_status {
 }
 
 model batch_officer {
-  id         Int      @id @default(autoincrement())
-  alumni_id  Int
-  batch      Int
-  position   String
-  term_start Int?
-  term_end   Int?
-  created_at DateTime @default(now())
-  updated_at DateTime @default(now()) @updatedAt
-  alumni     alumni   @relation(fields: [alumni_id], references: [id], onDelete: Cascade)
+  id             Int      @id @default(autoincrement())
+  alumni_id      Int
+  batch          Int
+  program        String?
+  is_overall_rep Boolean  @default(false)
+  position       String
+  term_start     Int?
+  term_end       Int?
+  created_at     DateTime @default(now())
+  updated_at     DateTime @default(now()) @updatedAt
+  alumni         alumni   @relation(fields: [alumni_id], references: [id], onDelete: Cascade)
 
-  @@unique([alumni_id, batch, position])
   @@index([batch])
+  @@index([batch, program, position])
   @@index([alumni_id])
 }
 

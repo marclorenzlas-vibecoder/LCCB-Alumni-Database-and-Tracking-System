@@ -25,6 +25,7 @@ const getLevelLabel = (level) => {
 
 const createEducationEntry = (entry = {}) => ({
   level: entry.level || '',
+  program: entry.program || entry.course || '',
   batch: entry.batch ?? ''
 });
 
@@ -71,7 +72,7 @@ const ExpandableDescription = ({ text, isExpanded, onToggle }) => {
 };
 
 const ALUMNI_PAGE_SIZE = 30;
-const ALUMNI_CACHE_LIST_KEY = 'lccb_cached_alumni_list';
+const ALUMNI_CACHE_LIST_KEY = 'lccb_cached_alumni_list_v2';
 const ALUMNI_CACHE_COUNT_KEY = 'lccb_alumni_cached_count';
 
 
@@ -94,6 +95,7 @@ const getPaginationItems = (currentPage, totalPages) => {
 };
 
 const DEFAULT_BATCH_OPTIONS = Array.from({ length: 60 }, (_, index) => String(new Date().getFullYear() - index));
+const BATCH_OFFICER_POSITIONS = ['President', 'Vice President', 'Secretary', 'Treasurer', 'Auditor', 'Public Relations Officer', 'Business Manager'];
 
 const getGroupLabel = (value) => {
   if (!value) return 'All Program';
@@ -260,7 +262,13 @@ const ProgramAlignmentReview = ({ value, notes }) => (
 const AlumniDirectory = () => {
   // Role
   const isTeacher = authService.isTeacher();
+  const staffScope = useMemo(() => (isTeacher ? authService.getStaffScope() : null), [isTeacher]);
+  const isScopedStaff = Boolean(isTeacher && staffScope && !staffScope.isSystemWide);
   const currentUser = useMemo(() => authService.getCurrentUser(), []);
+  const userScopedCacheKey = useMemo(
+    () => `${ALUMNI_CACHE_LIST_KEY}_${currentUser?.email || currentUser?.id || 'guest'}`,
+    [currentUser]
+  );
   const [searchParams, setSearchParams] = useSearchParams();
   const chatUserIdParam = searchParams.get('chatUserId');
   const [chatContactId, setChatContactId] = useState(chatUserIdParam || null);
@@ -310,7 +318,7 @@ const AlumniDirectory = () => {
   // Core data
   const [alumni, setAlumni] = useState(() => {
     try {
-      const cached = localStorage.getItem(ALUMNI_CACHE_LIST_KEY);
+      const cached = localStorage.getItem(userScopedCacheKey);
       if (cached) {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -349,11 +357,11 @@ const AlumniDirectory = () => {
   const [showLevelMenu, setShowLevelMenu] = useState(false);
   const [showBatchMenu, setShowBatchMenu] = useState(false);
   const [showGroupMenu, setShowGroupMenu] = useState(false);
-  const [showAddCourseMenu, setShowAddCourseMenu] = useState(false);
+  const [openAddCourseMenuIndex, setOpenAddCourseMenuIndex] = useState(null);
   const levelMenuRef = useRef(null);
   const batchMenuRef = useRef(null);
   const groupMenuRef = useRef(null);
-  const addCourseMenuRef = useRef(null);
+  const addCourseMenuRefs = useRef({});
   const alumniListRef = useRef(null);
   const paginationRef = useRef(null);
   const changePageTimeoutRef = useRef(null);
@@ -378,11 +386,15 @@ const AlumniDirectory = () => {
 
   // Batch officers
   const [batchOfficers, setBatchOfficers] = useState([]);
+  const [assignmentBatchOfficers, setAssignmentBatchOfficers] = useState([]);
   const [showOfficersModal, setShowOfficersModal] = useState(false);
   const [showAssignOfficerModal, setShowAssignOfficerModal] = useState(false);
-  const [officerForm, setOfficerForm] = useState({ alumni_id: '', position: '', batch: '' });
+  const [editingOfficerId, setEditingOfficerId] = useState(null);
+  const [showOfficerProgramMenu, setShowOfficerProgramMenu] = useState(false);
+  const [officerForm, setOfficerForm] = useState({ alumni_id: '', position: '', batch: '', program: '' });
   const [isAssigningOfficer, setIsAssigningOfficer] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const officerProgramMenuRef = useRef(null);
 
   // New record states
   const [newAchievement, setNewAchievement] = useState({ title: '', description: '', date: '' });
@@ -422,7 +434,80 @@ const AlumniDirectory = () => {
   const [newAlumni, setNewAlumni] = useState(blankAlumni);
   const [educationHistory, setEducationHistory] = useState([createEducationEntry()]);
 
-  const filterCourseSections = useMemo(() => buildRegisterCourseSections(selectedLevel), [selectedLevel]);
+  const scopedLevelOptions = useMemo(() => {
+    const base = sharedLevelOptions.filter((option) => option.value);
+    if (!isScopedStaff || !Array.isArray(staffScope?.allowedLevels)) return base;
+    const allowedSet = new Set(
+      staffScope.allowedLevels.map((l) =>
+        String(l).toUpperCase() === 'NIGHT_HIGH' ? 'INTEGRATED_SCHOOL' : String(l).toUpperCase()
+      )
+    );
+    return base.filter((opt) => allowedSet.has(opt.value));
+  }, [isScopedStaff, staffScope]);
+
+  const lockedSingleLevel = isScopedStaff && scopedLevelOptions.length === 1 ? scopedLevelOptions[0].value : '';
+  const lockedSingleProgram =
+    isScopedStaff && Array.isArray(staffScope?.allowedPrograms) && staffScope.allowedPrograms.length === 1
+      ? staffScope.allowedPrograms[0]
+      : '';
+
+  const filterCourseSections = useMemo(() => {
+    const baseSections = buildRegisterCourseSections(selectedLevel);
+    if (!isScopedStaff || !Array.isArray(staffScope?.allowedPrograms)) return baseSections;
+    const allowedProgs = new Set(staffScope.allowedPrograms.map((p) => String(p).toLowerCase()));
+    return baseSections
+      .map((sec) => ({
+        ...sec,
+        items: sec.items.filter((item) => allowedProgs.has(String(item.value).toLowerCase()))
+      }))
+      .filter((sec) => sec.items.length > 0);
+  }, [selectedLevel, isScopedStaff, staffScope]);
+
+  const scopedProgramSections = useMemo(() => {
+    const sections = groupSectionDefinitions.map((section) => ({
+      ...section,
+      items: [...section.items]
+    }));
+    if (!isScopedStaff || !Array.isArray(staffScope?.allowedPrograms)) return sections;
+
+    const allowedPrograms = new Set(staffScope.allowedPrograms.map((program) => String(program).trim().toLowerCase()));
+    return sections
+      .map((section) => ({
+        ...section,
+        items: section.items.filter((item) => allowedPrograms.has(String(item.value).trim().toLowerCase()))
+      }))
+      .filter((section) => section.items.length > 0);
+  }, [isScopedStaff, staffScope]);
+
+  const officerBatchAlumni = useMemo(() => alumni.filter((alumnus) => {
+    if (!officerForm.batch) return false;
+    const batchNumber = Number(officerForm.batch);
+    const history = [
+      ...(Array.isArray(alumnus.educationHistory) ? alumnus.educationHistory : []),
+      ...(Array.isArray(alumnus.directoryEducationHistory) ? alumnus.directoryEducationHistory : [])
+    ];
+    const belongsToBatch = Number(alumnus.batch) === batchNumber ||
+      Number(alumnus.directoryBatch) === batchNumber ||
+      (Array.isArray(alumnus.directoryBatches) && alumnus.directoryBatches.some((batch) => Number(batch) === batchNumber)) ||
+      history.some((entry) => Number(entry.batch) === batchNumber);
+    if (!belongsToBatch) return false;
+    if (!officerForm.program) return false;
+
+    const selectedProgram = String(officerForm.program).trim().toLowerCase();
+    const primaryProgramMatches = Number(alumnus.batch) === batchNumber &&
+      [alumnus.course, alumnus.directoryCourse].some((program) => String(program || '').trim().toLowerCase() === selectedProgram);
+    const historyProgramMatches = history.some((entry) => Number(entry.batch) === batchNumber &&
+      String(entry.program || entry.course || '').trim().toLowerCase() === selectedProgram);
+    return primaryProgramMatches || historyProgramMatches;
+  }), [alumni, officerForm.batch, officerForm.program]);
+
+  const availableOfficerAlumni = useMemo(() => officerBatchAlumni.filter((alumnus) => (
+    !assignmentBatchOfficers.some((officer) => {
+      if (Number(officer.alumni_id) !== Number(alumnus.id)) return false;
+      return officer.position === officerForm.position &&
+        String(officer.program || officer.alumni?.course || '').trim().toLowerCase() === String(officerForm.program || '').trim().toLowerCase();
+    })
+  )), [officerBatchAlumni, assignmentBatchOfficers, officerForm.position, officerForm.program]);
 
   const myAlumniRecord = useMemo(() => {
     return alumni.find((a) => isOwnerOfRecord(a));
@@ -451,26 +536,41 @@ const AlumniDirectory = () => {
     if (!myAlumniRecord) return [];
     const seen = new Set();
     const list = [];
-    const addEntry = (levelVal, batchVal) => {
+    const addEntry = (levelVal, batchVal, programVal = null) => {
       const lvl = String(levelVal || '').trim().toUpperCase();
       const bNum = batchVal !== null && batchVal !== undefined && batchVal !== '' ? Number(batchVal) : null;
+      const prog = String(programVal || '').trim() || null;
       if (!lvl && !Number.isFinite(bNum)) return;
-      const key = `${lvl}::${Number.isFinite(bNum) ? bNum : ''}`;
+      const key = `${lvl}::${Number.isFinite(bNum) ? bNum : ''}::${(prog || '').toUpperCase()}`;
       if (seen.has(key)) return;
       seen.add(key);
-      list.push({ level: lvl || null, batch: Number.isFinite(bNum) ? bNum : null });
+      list.push({ level: lvl || null, batch: Number.isFinite(bNum) ? bNum : null, program: prog });
     };
 
     const eduList = Array.isArray(myAlumniRecord.educationHistory) && myAlumniRecord.educationHistory.length > 0
       ? myAlumniRecord.educationHistory
-      : (Array.isArray(myAlumniRecord.directoryEducationHistory) ? myAlumniRecord.directoryEducationHistory : []);
+      : Array.isArray(myAlumniRecord.directoryEducationHistory) && myAlumniRecord.directoryEducationHistory.length > 0
+        ? myAlumniRecord.directoryEducationHistory
+        : Array.isArray(currentUser?.alumni?.educationHistory)
+          ? currentUser.alumni.educationHistory
+          : [];
 
-    eduList.forEach((edu) => addEntry(edu.level, edu.batch));
+    const hasAnyRowProgram = eduList.some((edu) => Boolean(String(edu?.program || edu?.course || '').trim()));
+    const fallbackCourse = myAlumniRecord.directoryCourse || myAlumniRecord.course || currentUser?.alumni?.course || null;
+
+    eduList.forEach((edu) => {
+      const rowProgram = edu?.program || edu?.course || (!hasAnyRowProgram ? fallbackCourse : null);
+      addEntry(edu.level, edu.batch, rowProgram);
+    });
     if (list.length === 0) {
-      addEntry(myAlumniRecord.level || myAlumniRecord.directoryLevel, myAlumniRecord.batch || myAlumniRecord.directoryBatch);
+      addEntry(
+        myAlumniRecord.level || myAlumniRecord.directoryLevel,
+        myAlumniRecord.batch || myAlumniRecord.directoryBatch,
+        fallbackCourse
+      );
     }
     return list;
-  }, [myAlumniRecord]);
+  }, [myAlumniRecord, currentUser]);
 
   const myCourses = useMemo(() => {
     const courses = [];
@@ -481,11 +581,11 @@ const AlumniDirectory = () => {
       }
     };
     if (myAlumniRecord) {
+      if (myAlumniRecord.educationHistory) {
+        myAlumniRecord.educationHistory.forEach((edu) => addCourse(edu.program || edu.course));
+      }
       addCourse(myAlumniRecord.course);
       addCourse(myAlumniRecord.directoryCourse);
-      if (myAlumniRecord.educationHistory) {
-        myAlumniRecord.educationHistory.forEach((edu) => addCourse(edu.course));
-      }
     }
     if (courses.length === 0 && currentUser?.alumni?.course) {
       addCourse(currentUser.alumni.course);
@@ -501,7 +601,9 @@ const AlumniDirectory = () => {
         const parts = [];
         if (crit.level) parts.push(getLevelLabel(crit.level));
         if (crit.batch !== null && crit.batch !== undefined) parts.push(`Batch ${crit.batch}`);
-        if (crit.level && PROGRAM_LEVELS.has(crit.level) && primaryCourse) {
+        if (crit.program) {
+          parts.push(crit.program);
+        } else if (crit.level && PROGRAM_LEVELS.has(crit.level) && primaryCourse && myEducationCriteria.length === 1) {
           parts.push(primaryCourse);
         }
         return parts.join(' • ');
@@ -520,7 +622,10 @@ const AlumniDirectory = () => {
       return { ...entry, [field]: value };
     }));
   };
-  const addEducationHistoryEntry = () => setEducationHistory((prev) => [...prev, createEducationEntry()]);
+  const addEducationHistoryEntry = () => setEducationHistory((prev) => [...prev, createEducationEntry({
+    level: lockedSingleLevel || '',
+    program: lockedSingleProgram || ''
+  })]);
   const removeEducationHistoryEntry = (index) => {
     setEducationHistory((prev) => {
       if (prev.length <= 1) return [createEducationEntry()];
@@ -536,7 +641,7 @@ const AlumniDirectory = () => {
       const data = await alumniService.getAllAlumni();
       setAlumni(data);
       try {
-        localStorage.setItem(ALUMNI_CACHE_LIST_KEY, JSON.stringify(data));
+        localStorage.setItem(userScopedCacheKey, JSON.stringify(data));
       } catch (e) {
         // ignore storage quota
       }
@@ -655,19 +760,47 @@ const AlumniDirectory = () => {
 
   const hasExplicitFilter = Boolean(searchTerm.trim() || selectedLevel || selectedGroup || selectedBatch);
 
+  const getRecordEducationEntries = (a) => {
+    const entries = [];
+    const seen = new Set();
+    const pushEntry = (lvl, prog, batchVal) => {
+      const normLvl = String(lvl || '').trim().toUpperCase();
+      const normProg = String(prog || '').trim();
+      const normBatch = batchVal !== null && batchVal !== undefined && batchVal !== '' ? String(batchVal).trim() : '';
+      if (!normLvl && !normProg && !normBatch) return;
+      const key = `${normLvl}::${normProg.toUpperCase()}::${normBatch}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push({ level: normLvl, program: normProg, batch: normBatch });
+    };
+
+    const rawEdu = Array.isArray(a?.directoryEducationHistory) && a.directoryEducationHistory.length > 0
+      ? a.directoryEducationHistory
+      : (Array.isArray(a?.educationHistory) ? a.educationHistory : []);
+    const hasRowProg = rawEdu.some((e) => Boolean(String(e?.program || e?.course || '').trim()));
+    const fallbackProg = a?.directoryCourse || a?.course || '';
+
+    rawEdu.forEach((e) => {
+      const rowProg = e?.program || e?.course || (!hasRowProg ? fallbackProg : '');
+      pushEntry(e?.level, rowProg, e?.batch);
+    });
+    pushEntry(a?.level || a?.directoryLevel, fallbackProg, a?.batch || a?.directoryBatch);
+    return entries;
+  };
+
   const filterBySearchLevelGroup = (sourceList) => {
     let data = [...sourceList];
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase();
       data = data.filter((a) => {
-        const itemBatches = [];
-        if (a.batch) itemBatches.push(String(a.batch), `batch ${a.batch}`);
-        if (a.educationHistory) {
-          a.educationHistory.forEach((edu) => {
-            if (edu.batch) itemBatches.push(String(edu.batch), `batch ${edu.batch}`);
-          });
-        }
+        const eduEntries = getRecordEducationEntries(a);
+        const eduTokens = [];
+        eduEntries.forEach((edu) => {
+          if (edu.batch) eduTokens.push(edu.batch, `batch ${edu.batch}`);
+          if (edu.program) eduTokens.push(edu.program);
+          if (edu.level) eduTokens.push(edu.level, getLevelLabel(edu.level));
+        });
         const fullName = `${a.firstName || ''} ${a.lastName || ''}`.trim().toLowerCase();
 
         return (
@@ -684,18 +817,32 @@ const AlumniDirectory = () => {
             a.level,
             a.skills,
             a.graduationYear?.toString(),
-            ...itemBatches,
+            ...eduTokens,
           ].some((v) => v && v.toString().toLowerCase().includes(term))
         );
       });
     }
 
-    if (selectedLevel) {
-      data = data.filter((a) => (a.level || a.directoryLevel) === selectedLevel);
-    }
+    if (selectedLevel || selectedGroup || selectedBatch) {
+      const targetLvl = selectedLevel ? String(selectedLevel).trim().toUpperCase() : '';
+      const targetProg = selectedGroup ? String(selectedGroup).trim().toUpperCase() : '';
+      const targetBatch = selectedBatch ? String(selectedBatch).trim() : '';
 
-    if (selectedGroup) {
-      data = data.filter((a) => (a.course || a.directoryCourse) === selectedGroup);
+      data = data.filter((a) => {
+        const eduEntries = getRecordEducationEntries(a);
+        if (eduEntries.length > 0) {
+          return eduEntries.some((edu) => {
+            const lvlOk = !targetLvl || edu.level === targetLvl;
+            const progOk = !targetProg || edu.program.toUpperCase() === targetProg;
+            const batchOk = !targetBatch || edu.batch === targetBatch;
+            return lvlOk && progOk && batchOk;
+          });
+        }
+        const lvlOk = !targetLvl || String(a.level || a.directoryLevel || '').trim().toUpperCase() === targetLvl;
+        const progOk = !targetProg || String(a.course || a.directoryCourse || '').trim().toUpperCase() === targetProg;
+        const batchOk = !targetBatch || String(a.batch || a.directoryBatch || '').trim() === targetBatch;
+        return lvlOk && progOk && batchOk;
+      });
     }
 
     return data;
@@ -714,47 +861,56 @@ const AlumniDirectory = () => {
       data = data.filter((a) => {
         if (isOwnerOfRecord(a)) return true;
 
-        // Collect all (level, batch) pairs for this alumnus
+        // Collect all (level, batch, program) tuples for this alumnus
         const peerEntries = [];
-        const addPeerEntry = (levelVal, batchVal) => {
+        const addPeerEntry = (levelVal, batchVal, programVal = null) => {
           const lvl = String(levelVal || '').trim().toUpperCase();
           const bNum = batchVal !== null && batchVal !== undefined && batchVal !== '' ? Number(batchVal) : null;
+          const prog = String(programVal || '').trim().toUpperCase() || null;
           if (!lvl && !Number.isFinite(bNum)) return;
-          peerEntries.push({ level: lvl || null, batch: Number.isFinite(bNum) ? bNum : null });
+          peerEntries.push({ level: lvl || null, batch: Number.isFinite(bNum) ? bNum : null, program: prog });
         };
 
         const peerEdu = Array.isArray(a.directoryEducationHistory) && a.directoryEducationHistory.length > 0
           ? a.directoryEducationHistory
           : (Array.isArray(a.educationHistory) && a.educationHistory.length > 0 ? a.educationHistory : []);
 
-        peerEdu.forEach((edu) => addPeerEntry(edu.level, edu.batch));
-        addPeerEntry(a.level || a.directoryLevel, a.batch || a.directoryBatch);
+        const peerHasAnyRowProgram = peerEdu.some((edu) => Boolean(String(edu?.program || edu?.course || '').trim()));
+        const peerFallbackCourse = a.directoryCourse || a.course || null;
+
+        peerEdu.forEach((edu) => {
+          const rowProg = edu?.program || edu?.course || (!peerHasAnyRowProgram ? peerFallbackCourse : null);
+          addPeerEntry(edu.level, edu.batch, rowProg);
+        });
+        addPeerEntry(a.level || a.directoryLevel, a.batch || a.directoryBatch, peerFallbackCourse);
 
         const peerCourses = [];
         const addCourse = (value) => {
           const normalized = String(value || '').trim().toUpperCase();
           if (normalized && !peerCourses.includes(normalized)) peerCourses.push(normalized);
         };
+        if (a.educationHistory) {
+          a.educationHistory.forEach((edu) => addCourse(edu.program || edu.course));
+        }
         addCourse(a.course);
         addCourse(a.directoryCourse);
-        if (a.educationHistory) {
-          a.educationHistory.forEach((edu) => addCourse(edu.course));
-        }
 
         if (myEducationCriteria.length > 0) {
           return myEducationCriteria.some((crit) => {
-            const matchesLevelAndBatch = peerEntries.some((peer) => {
+            const critProg = crit.program ? crit.program.toUpperCase() : null;
+            return peerEntries.some((peer) => {
               const levelOk = !crit.level || !peer.level || peer.level === crit.level;
               const batchOk = crit.batch === null || peer.batch === crit.batch;
-              return levelOk && batchOk;
-            });
-            if (!matchesLevelAndBatch) return false;
+              if (!levelOk || !batchOk) return false;
 
-            // For College / ETEEAP / Grad School, also match the user's program
-            if (crit.level && PROGRAM_LEVELS.has(crit.level) && myCourses.length > 0) {
-              return peerCourses.some((c) => myCourses.includes(c));
-            }
-            return true;
+              if (critProg) {
+                return peer.program ? peer.program === critProg : peerCourses.includes(critProg);
+              }
+              if (crit.level && PROGRAM_LEVELS.has(crit.level) && myCourses.length > 0) {
+                return peer.program ? myCourses.includes(peer.program) : peerCourses.some((c) => myCourses.includes(c));
+              }
+              return true;
+            });
           });
         }
 
@@ -767,7 +923,7 @@ const AlumniDirectory = () => {
     }
 
     return filterBySearchLevelGroup(data);
-  }, [alumni, searchTerm, selectedLevel, selectedGroup, hasExplicitFilter, isTeacher, myEducationCriteria, myBatches, myCourses]);
+  }, [alumni, searchTerm, selectedLevel, selectedGroup, selectedBatch, hasExplicitFilter, isTeacher, myEducationCriteria, myBatches, myCourses]);
 
   // Derived batches across alumni so multiple filters can be combined freely
   const batches = useMemo(() => {
@@ -791,12 +947,12 @@ const AlumniDirectory = () => {
       const clickInsideLevel = levelMenuRef.current && levelMenuRef.current.contains(event.target);
       const clickInsideBatch = batchMenuRef.current && batchMenuRef.current.contains(event.target);
       const clickInsideGroup = groupMenuRef.current && groupMenuRef.current.contains(event.target);
-      const clickInsideAddCourse = addCourseMenuRef.current && addCourseMenuRef.current.contains(event.target);
+      const clickInsideAddCourse = Object.values(addCourseMenuRefs.current).some((node) => node && node.contains(event.target));
 
       if (!clickInsideLevel) setShowLevelMenu(false);
       if (!clickInsideBatch) setShowBatchMenu(false);
       if (!clickInsideGroup) setShowGroupMenu(false);
-      if (!clickInsideAddCourse) setShowAddCourseMenu(false);
+      if (!clickInsideAddCourse) setOpenAddCourseMenuIndex(null);
     };
 
     const handleEscape = (event) => {
@@ -804,7 +960,7 @@ const AlumniDirectory = () => {
         setShowLevelMenu(false);
         setShowBatchMenu(false);
         setShowGroupMenu(false);
-        setShowAddCourseMenu(false);
+        setOpenAddCourseMenuIndex(null);
       }
     };
 
@@ -833,7 +989,7 @@ const AlumniDirectory = () => {
       );
     }
 
-    // Sort by Level group first, then by selected sort field
+    // Sort by Level group first (using latest batch's level), then by selected sort field
     const LEVEL_ORDER = [
       'GRAD_SCHOOL',
       'COLLEGE',
@@ -844,8 +1000,28 @@ const AlumniDirectory = () => {
       'NIGHT_HIGH',
       'INTEGRATED_SCHOOL',
     ];
+    const getLatestLevel = (record) => {
+      const eduSource = Array.isArray(record?.directoryEducationHistory) && record.directoryEducationHistory.length > 0
+        ? record.directoryEducationHistory
+        : (Array.isArray(record?.educationHistory) ? record.educationHistory : []);
+      if (eduSource.length > 0) {
+        const best = eduSource.reduce((acc, cur) => {
+          if (!acc) return cur;
+          const accBatch = Number(acc?.batch || acc?.graduationYear || 0) || 0;
+          const curBatch = Number(cur?.batch || cur?.graduationYear || 0) || 0;
+          if (curBatch !== accBatch) return curBatch > accBatch ? cur : acc;
+          const accRank = LEVEL_ORDER.indexOf(String(acc?.level || '').trim().toUpperCase());
+          const curRank = LEVEL_ORDER.indexOf(String(cur?.level || '').trim().toUpperCase());
+          const safeAccRank = accRank === -1 ? LEVEL_ORDER.length : accRank;
+          const safeCurRank = curRank === -1 ? LEVEL_ORDER.length : curRank;
+          return safeCurRank <= safeAccRank ? cur : acc;
+        }, null);
+        if (best?.level) return String(best.level).trim().toUpperCase();
+      }
+      return String(record?.level || record?.directoryLevel || '').trim().toUpperCase();
+    };
     const getLevelRank = (record) => {
-      const raw = String(record?.level || record?.directoryLevel || '').trim().toUpperCase();
+      const raw = getLatestLevel(record);
       const idx = LEVEL_ORDER.indexOf(raw);
       return idx === -1 ? LEVEL_ORDER.length : idx;
     };
@@ -951,12 +1127,15 @@ const AlumniDirectory = () => {
     };
   }, []);
 
-  // Load batch officers when a batch is selected
+  const activeOfficerProgram = selectedGroup || lockedSingleProgram || '';
+  const canViewBatchOfficers = Boolean(selectedBatch && activeOfficerProgram);
+
+  // Load batch officers when both a batch and a program are selected
   useEffect(() => {
     const loadBatchOfficers = async () => {
-      if (selectedBatch) {
+      if (selectedBatch && activeOfficerProgram) {
         try {
-          const officers = await officerService.getOfficersByBatch(selectedBatch);
+          const officers = await officerService.getOfficersByBatch(selectedBatch, activeOfficerProgram);
           setBatchOfficers(officers);
         } catch (error) {
           console.error('Error loading batch officers:', error);
@@ -964,38 +1143,89 @@ const AlumniDirectory = () => {
         }
       } else {
         setBatchOfficers([]);
+        setShowOfficersModal(false);
       }
     };
     loadBatchOfficers();
-  }, [selectedBatch]);
+  }, [selectedBatch, activeOfficerProgram]);
+
+  useEffect(() => {
+    if (!showAssignOfficerModal || !officerForm.batch) {
+      setAssignmentBatchOfficers([]);
+      return undefined;
+    }
+
+    let active = true;
+    setAssignmentBatchOfficers([]);
+    officerService.getOfficersByBatch(officerForm.batch)
+      .then((officers) => {
+        if (active) setAssignmentBatchOfficers(Array.isArray(officers) ? officers : []);
+      })
+      .catch(() => {
+        if (active) setAssignmentBatchOfficers([]);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [showAssignOfficerModal, officerForm.batch]);
 
   // Open assign officer modal
   const openAssignOfficerModal = () => {
-    setOfficerForm({ alumni_id: '', position: '', batch: selectedBatch || '' });
+    setEditingOfficerId(null);
+    setShowOfficerProgramMenu(false);
+    setOfficerForm({
+      alumni_id: '',
+      position: '',
+      batch: selectedBatch || '',
+      program: activeOfficerProgram || ''
+    });
     setShowAssignOfficerModal(true);
   };
 
-  // Handle officer assignment
+  // Open edit officer modal
+  const openEditOfficerModal = (officer) => {
+    setEditingOfficerId(officer.id);
+    setShowOfficerProgramMenu(false);
+    setOfficerForm({
+      alumni_id: String(officer.alumni_id || officer.alumni?.id || ''),
+      position: officer.position || '',
+      batch: String(officer.batch || selectedBatch || ''),
+      program: officer.program || officer.alumni?.course || activeOfficerProgram || ''
+    });
+    setShowAssignOfficerModal(true);
+  };
+
+  // Handle officer assignment or update
   const handleAssignOfficer = async (e) => {
     e.preventDefault();
-    if (!officerForm.alumni_id || !officerForm.position || !officerForm.batch) {
+    if (!officerForm.position || !officerForm.program || (!editingOfficerId && (!officerForm.alumni_id || !officerForm.batch))) {
       toast.error('Please fill in all required fields');
       return;
     }
 
     setIsAssigningOfficer(true);
     try {
-      await officerService.assignOfficer(officerForm);
-      toast.success('Officer assigned successfully!');
+      if (editingOfficerId) {
+        await officerService.updateOfficer(editingOfficerId, {
+          position: officerForm.position,
+          program: officerForm.program
+        });
+        toast.success('Officer updated successfully!');
+      } else {
+        await officerService.assignOfficer(officerForm);
+        toast.success('Officer assigned successfully!');
+      }
       setShowAssignOfficerModal(false);
+      setEditingOfficerId(null);
 
       // Reload officers
-      if (selectedBatch) {
-        const officers = await officerService.getOfficersByBatch(selectedBatch);
+      if (selectedBatch && activeOfficerProgram) {
+        const officers = await officerService.getOfficersByBatch(selectedBatch, activeOfficerProgram);
         setBatchOfficers(officers);
       }
     } catch (error) {
-      console.error('Error assigning officer:', error);
+      console.error('Error saving officer:', error);
 
       // Check if it's an authentication error
       if (error.response?.status === 401 || error.response?.status === 403) {
@@ -1007,7 +1237,7 @@ const AlumniDirectory = () => {
           toast.error('Access denied. You need teacher privileges to perform this action.');
         }
       } else {
-        toast.error(error.response?.data?.message || 'Failed to assign officer');
+        toast.error(error.response?.data?.message || (editingOfficerId ? 'Failed to update officer' : 'Failed to assign officer'));
       }
     } finally {
       setIsAssigningOfficer(false);
@@ -1021,8 +1251,8 @@ const AlumniDirectory = () => {
       await officerService.removeOfficer(officerId);
       toast.success('Officer removed successfully!');
       // Reload officers
-      if (selectedBatch) {
-        const officers = await officerService.getOfficersByBatch(selectedBatch);
+      if (selectedBatch && activeOfficerProgram) {
+        const officers = await officerService.getOfficersByBatch(selectedBatch, activeOfficerProgram);
         setBatchOfficers(officers);
       }
     } catch (error) {
@@ -1060,31 +1290,33 @@ const AlumniDirectory = () => {
     }
   };
 
-  const setNewAlumniField = (name, value) => {
-    setNewAlumni((prev) => ({
-      ...prev,
-      [name]: value,
-      ...(name === 'level' ? { course: '' } : {})
-    }));
-  };
-
   // Add alumni
   const handleAddAlumni = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
+
+    const cleanedHistory = educationHistory
+      .filter((entry) => entry.level)
+      .map((entry) => ({
+        level: entry.level,
+        program: entry.program || null,
+        batch: entry.batch ? parseInt(entry.batch, 10) : null,
+        graduationYear: entry.graduationYear ? parseInt(entry.graduationYear, 10) : (entry.batch ? parseInt(entry.batch, 10) : null)
+      }));
+    const primary = [...cleanedHistory].reverse().find((entry) => entry.program) || {};
+    if (!primary.level || !primary.program) {
+      toast.error('Add at least one education history entry with a level and program.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      const cleanedHistory = educationHistory
-        .filter((entry) => entry.level)
-        .map((entry) => ({
-          level: entry.level,
-          batch: entry.batch ? parseInt(entry.batch, 10) : null
-        }));
-      const primary = cleanedHistory.length > 0 ? cleanedHistory[cleanedHistory.length - 1] : {};
       const payload = {
         ...newAlumni,
-        level: primary.level || newAlumni.level || null,
-        batch: primary.batch || newAlumni.batch || null,
+        course: primary.program,
+        level: primary.level,
+        batch: primary.batch || null,
+        graduationYear: primary.graduationYear || null,
         educationHistory: cleanedHistory
       };
       const created = await alumniService.addAlumni(payload);
@@ -1221,7 +1453,11 @@ const AlumniDirectory = () => {
     });
     setEducationHistory(
       alumnus.educationHistory && alumnus.educationHistory.length > 0
-        ? alumnus.educationHistory.map(entry => ({ level: entry.level, batch: entry.batch }))
+        ? alumnus.educationHistory.map(entry => ({
+            level: entry.level,
+            program: entry.program || entry.course || '',
+            batch: entry.batch
+          }))
         : [createEducationEntry()]
     );
     setShowEditModal(true);
@@ -1412,11 +1648,12 @@ const AlumniDirectory = () => {
     <button
       type="button"
       onClick={() => {
-        if (!selectedBatch) return;
+        if (!canViewBatchOfficers) return;
         setShowOfficersModal(true);
       }}
-      disabled={!selectedBatch}
-      className={`inline-flex h-[50px] w-full sm:w-auto shrink-0 items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-semibold shadow-sm transition ${selectedBatch
+      disabled={!canViewBatchOfficers}
+      title={canViewBatchOfficers ? `View Batch ${selectedBatch} ${activeOfficerProgram} Officers` : 'Select both a Batch and a Program to view Batch Officers'}
+      className={`inline-flex h-[50px] w-full sm:w-auto shrink-0 items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-semibold shadow-sm transition ${canViewBatchOfficers
         ? 'border-blue-200 bg-blue-50 text-blue-700 hover:border-blue-300 hover:bg-blue-100'
         : 'cursor-not-allowed border-gray-200 bg-gray-100 text-gray-400'
         }`}
@@ -1426,7 +1663,9 @@ const AlumniDirectory = () => {
           <path d="M4.5 6.375a4.125 4.125 0 118.25 0 4.125 4.125 0 01-8.25 0zM14.25 8.625a3.375 3.375 0 116.75 0 3.375 3.375 0 01-6.75 0zM1.5 19.125a7.125 7.125 0 0114.25 0v.003l-.001.119a.75.75 0 01-.363.63 13.067 13.067 0 01-6.761 1.873c-2.472 0-4.786-.684-6.76-1.873a.75.75 0 01-.364-.63l-.001-.122zM17.25 19.128l-.001.144a2.25 2.25 0 01-.233.96 10.088 10.088 0 005.06-1.01.75.75 0 00.42-.643 4.875 4.875 0 00-6.957-4.611 8.586 8.586 0 011.71 5.157v.003z" />
         </svg>
       </span>
-      <span className="whitespace-nowrap">{selectedBatch ? `Batch ${selectedBatch} Officers (${batchOfficers.length})` : 'Batch Officers'}</span>
+      <span className="whitespace-nowrap">
+        {canViewBatchOfficers ? `Batch ${selectedBatch} ${activeOfficerProgram} Officers (${batchOfficers.length})` : 'Batch Officers'}
+      </span>
     </button>
   );
 
@@ -1451,7 +1690,21 @@ const AlumniDirectory = () => {
           <h2 className="text-xl font-semibold text-gray-900">Alumni Directory</h2>
           {isTeacher && (
             <button
-              onClick={() => { setNewAlumni(blankAlumni); setShowAddModal(true); }}
+              onClick={() => {
+                setNewAlumni({
+                  ...blankAlumni,
+                  level: lockedSingleLevel || '',
+                  course: lockedSingleProgram || ''
+                });
+                setEducationHistory([
+                  createEducationEntry({
+                    level: lockedSingleLevel || '',
+                    program: lockedSingleProgram || '',
+                    batch: ''
+                  })
+                ]);
+                setShowAddModal(true);
+              }}
               className={addActionClass}
             >
               Add New
@@ -1551,6 +1804,7 @@ const AlumniDirectory = () => {
                             <div key={idx} className="rounded-md border border-transparent bg-transparent p-3">
                               <p className="text-sm font-medium text-gray-900">{idx + 1}. {getLevelLabel(entry.level)}</p>
                               <div className="mt-2 flex flex-wrap gap-2">
+                                {entry.program && <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-indigo-50 text-xs font-semibold text-indigo-800 border border-indigo-100">{entry.program}</span>}
                                 {entry.batch && <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-blue-50 text-xs font-semibold text-blue-800 border border-blue-100">Batch: {entry.batch}</span>}
                               </div>
                             </div>
@@ -1812,31 +2066,65 @@ const AlumniDirectory = () => {
                     <div className="mb-4 flex items-center justify-between gap-3">
                       <div>
                         <h4 className="text-lg font-semibold text-slate-900">Education History</h4>
-                        <p className="text-sm text-slate-500">Add level, batch, and graduation year entries.</p>
+                        <p className="text-sm text-slate-500">Add a level, program, and batch for each entry.</p>
                       </div>
                       <button
                         type="button"
                         onClick={addEducationHistoryEntry}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-100 transition-colors"
                       >
-                        + Add Level & Batch
+                        Add New
                       </button>
                     </div>
                     <div className="space-y-3">
                       {educationHistory.map((entry, index) => (
-                        <div key={`edu-${index}`} className="grid grid-cols-1 gap-3 p-3 rounded-lg border border-gray-200 bg-white sm:grid-cols-2">
+                        <div key={`edu-${index}`} className="grid grid-cols-1 gap-3 p-3 rounded-lg border border-gray-200 bg-white sm:grid-cols-3">
                           <div>
                             <label className="block text-xs font-medium text-gray-600 mb-1">Level</label>
                             <select
-                              value={entry.level}
+                              value={lockedSingleLevel || entry.level}
                               onChange={(e) => handleEducationHistoryChange(index, 'level', e.target.value)}
-                              className="block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                              disabled={Boolean(lockedSingleLevel)}
+                              className="block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-600 disabled:cursor-not-allowed"
                             >
-                              <option value="">Select Level</option>
-                              {sharedLevelOptions.filter((opt) => opt.value).map((opt) => (
+                              {!lockedSingleLevel && <option value="">Select Level</option>}
+                              {scopedLevelOptions.map((opt) => (
                                 <option key={opt.value} value={opt.value}>{opt.label}</option>
                               ))}
                             </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-gray-600 mb-1">Program</label>
+                            <FilterMenu
+                              menuRef={(node) => {
+                                if (node) {
+                                  addCourseMenuRefs.current[index] = node;
+                                } else {
+                                  delete addCourseMenuRefs.current[index];
+                                }
+                              }}
+                              isOpen={openAddCourseMenuIndex === index}
+                              setIsOpen={(next) => {
+                                setOpenAddCourseMenuIndex((prev) => {
+                                  const resolved = typeof next === 'function' ? next(prev === index) : next;
+                                  return resolved ? index : null;
+                                });
+                              }}
+                              disabled={Boolean(lockedSingleProgram)}
+                              buttonLabel="Select Program"
+                              selectedLabel={entry.program || 'Select Program'}
+                              selectedValue={entry.program || ''}
+                              icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                              sections={scopedProgramSections}
+                              onSelect={(value) => {
+                                handleEducationHistoryChange(index, 'program', value);
+                                setOpenAddCourseMenuIndex(null);
+                              }}
+                              panelTitle="Select Program"
+                              menuWidthClass="w-full"
+                              panelWidthClass="w-full sm:w-96"
+                              alignClass="left-0"
+                            />
                           </div>
                           <div>
                             <label className="block text-xs font-medium text-gray-600 mb-1">Batch</label>
@@ -1851,9 +2139,8 @@ const AlumniDirectory = () => {
                               ))}
                             </select>
                           </div>
-                          <div className="flex items-end justify-between gap-3">
-                            <div className="text-xs text-gray-500">Select the level and matching batch for this entry.</div>
-                            {educationHistory.length > 1 && (
+                          {educationHistory.length > 1 && (
+                            <div className="sm:col-span-3 flex justify-end">
                               <button
                                 type="button"
                                 onClick={() => removeEducationHistoryEntry(index)}
@@ -1861,34 +2148,13 @@ const AlumniDirectory = () => {
                               >
                                 Remove
                               </button>
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
 
                     <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div>
-                        <label className="block text-sm font-medium text-slate-700 mb-1">Course</label>
-                        <FilterMenu
-                          menuRef={addCourseMenuRef}
-                          isOpen={showAddCourseMenu}
-                          setIsOpen={setShowAddCourseMenu}
-                          buttonLabel="Select course"
-                          selectedLabel={getCourseLabel(newAlumni.course)}
-                          selectedValue={newAlumni.course}
-                          icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
-                          sections={educationHistory[0]?.level ? registerCourseSections.filter((section) => section.key === educationHistory[0].level) : registerCourseSections}
-                          onSelect={(value) => {
-                            setNewAlumniField('course', newAlumni.course === value ? '' : value);
-                            setShowAddCourseMenu(false);
-                          }}
-                          panelTitle={educationHistory[0]?.level ? `${getLevelLabel(educationHistory[0].level)} Courses` : 'Select Course'}
-                          panelWidthClass="w-full"
-                          alignClass="left-0"
-                        />
-                        <input type="hidden" name="course" value={newAlumni.course} required />
-                      </div>
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">Current Position</label>
                         <input type="text" name="currentPosition" value={newAlumni.currentPosition} onChange={handleInputChange} className="app-input" />
@@ -2066,27 +2332,44 @@ const AlumniDirectory = () => {
         )}
 
         {/* Batch Officers Modal */}
-        {showOfficersModal && selectedBatch && (
-          <div className="fixed inset-0 bg-gray-500 bg-opacity-75 flex items-center justify-center p-4 z-50">
-            <div className="bg-white rounded-2xl shadow-2xl max-w-4xl w-full max-h-[88vh] overflow-hidden flex flex-col border border-blue-100">
-              <div className="px-6 py-5 border-b border-blue-100 flex items-center justify-between bg-gradient-to-r from-blue-50 via-white to-blue-50">
-                <div>
-                  <h3 className="text-xl font-bold text-slate-900 flex items-center">
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-6 h-6 mr-2 text-blue-600">
-                      <path d="M4.5 6.375a4.125 4.125 0 118.25 0 4.125 4.125 0 01-8.25 0zM14.25 8.625a3.375 3.375 0 116.75 0 3.375 3.375 0 01-6.75 0zM1.5 19.125a7.125 7.125 0 0114.25 0v.003l-.001.119a.75.75 0 01-.363.63 13.067 13.067 0 01-6.761 1.873c-2.472 0-4.786-.684-6.76-1.873a.75.75 0 01-.364-.63l-.001-.122zM17.25 19.128l-.001.144a2.25 2.25 0 01-.233.96 10.088 10.088 0 005.06-1.01.75.75 0 00.42-.643 4.875 4.875 0 00-6.957-4.611 8.586 8.586 0 011.71 5.157v.003z" />
+        {showOfficersModal && canViewBatchOfficers && (
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4 z-50"
+            onClick={() => setShowOfficersModal(false)}
+          >
+            <div
+              className={`bg-white rounded-2xl shadow-2xl ${batchOfficers.length <= 1 ? 'max-w-lg' : 'max-w-3xl'} w-full max-h-[86vh] overflow-hidden flex flex-col border border-slate-200/80`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="px-6 py-5 border-b border-slate-100 flex items-center justify-between gap-4 bg-gradient-to-r from-blue-950/[0.03] via-white to-blue-50/40">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="h-11 w-11 rounded-xl bg-blue-900 text-white flex items-center justify-center shadow-sm shrink-0">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
                       <path d="M4.5 6.375a4.125 4.125 0 118.25 0 4.125 4.125 0 01-8.25 0zM14.25 8.625a3.375 3.375 0 116.75 0 3.375 3.375 0 01-6.75 0zM1.5 19.125a7.125 7.125 0 0114.25 0v.003l-.001.119a.75.75 0 01-.363.63 13.067 13.067 0 01-6.761 1.873c-2.472 0-4.786-.684-6.76-1.873a.75.75 0 01-.364-.63l-.001-.122zM17.25 19.128l-.001.144a2.25 2.25 0 01-.233.96 10.088 10.088 0 005.06-1.01.75.75 0 00.42-.643 4.875 4.875 0 00-6.957-4.611 8.586 8.586 0 011.71 5.157v.003z" />
                     </svg>
-                    Batch {selectedBatch} Officers
-                  </h3>
-                  <p className="text-sm text-slate-500 mt-1">{batchOfficers.length} officer{batchOfficers.length !== 1 ? 's' : ''} serving the batch</p>
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-lg font-bold text-slate-900 truncate">
+                      Batch {selectedBatch} Officers
+                    </h3>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                        {activeOfficerProgram}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        · {batchOfficers.length} {batchOfficers.length === 1 ? 'officer' : 'officers'}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                   {isTeacher && (
                     <button
                       onClick={openAssignOfficerModal}
-                      className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors flex items-center gap-2 shadow-sm"
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-900 rounded-xl hover:bg-blue-800 transition-colors flex items-center gap-1.5 shadow-sm"
                     >
-                      <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                      <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
                         <path d="M8 9a3 3 0 100-6 3 3 0 000 6zM8 11a6 6 0 016 6H2a6 6 0 016-6zM16 7a1 1 0 10-2 0v1h-1a1 1 0 100 2h1v1a1 1 0 102 0v-1h1a1 1 0 100-2h-1V7z" />
                       </svg>
                       Assign Officer
@@ -2094,78 +2377,111 @@ const AlumniDirectory = () => {
                   )}
                   <button
                     onClick={() => setShowOfficersModal(false)}
-                    className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-full p-2 transition-colors"
+                    aria-label="Close modal"
+                    className="h-9 w-9 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors"
                   >
-                    <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                     </svg>
                   </button>
                 </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto scrollbar-hide p-5 bg-slate-50/60">
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto scrollbar-hide p-5 bg-slate-50/70">
                 {batchOfficers.length === 0 ? (
-                  <div className="text-center py-10 bg-white rounded-2xl border border-blue-100 shadow-sm">
-                    <svg xmlns="http://www.w3.org/2000/svg" className="mx-auto h-11 w-11 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z" />
-                    </svg>
-                    <p className="mt-3 text-slate-600 font-medium">No officers assigned for this batch yet.</p>
+                  <div className="text-center py-12 px-6 bg-white rounded-2xl border border-dashed border-slate-200">
+                    <div className="mx-auto h-12 w-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                      <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z" />
+                      </svg>
+                    </div>
+                    <p className="mt-3 text-sm font-semibold text-slate-800">No officers assigned yet</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      There are currently no Batch {selectedBatch} officers for {activeOfficerProgram}.
+                    </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {batchOfficers.map((officer) => (
-                      <div
-                        key={officer.id}
-                        className="overflow-hidden rounded-2xl border border-blue-100 bg-white shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg hover:border-blue-200"
-                      >
-                        <div className="h-1 bg-gradient-to-r from-blue-600 via-sky-500 to-blue-400" />
-                        <div className="flex items-start gap-4 p-5">
-                          <img
-                            src={getOfficerImageSrc(officer.alumni)}
-                            alt={getPersonName(officer.alumni)}
-                            className="w-20 h-20 rounded-2xl object-cover border-2 border-blue-100 flex-shrink-0 shadow-sm bg-blue-50"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-start justify-between mb-2">
-                              <div>
-                                <h4 className="text-base font-bold text-slate-900 truncate">
-                                  {getPersonName(officer.alumni)}
-                                </h4>
-                                <p className="text-xs text-slate-500 truncate">{officer.alumni.email || 'No email provided'}</p>
+                  <div className={`grid grid-cols-1 ${batchOfficers.length > 1 ? 'sm:grid-cols-2' : ''} gap-3.5`}>
+                    {batchOfficers.map((officer) => {
+                      const posLower = String(officer.position || '').toLowerCase();
+                      const positionBadgeClass = posLower === 'president'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : posLower === 'vice president'
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          : 'bg-blue-50 text-blue-700 border-blue-200';
+
+                      return (
+                        <div
+                          key={officer.id}
+                          className="group relative overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm transition-all duration-200 hover:border-blue-200 hover:shadow-md"
+                        >
+                          <div className="flex items-center gap-4">
+                            <img
+                              src={getOfficerImageSrc(officer.alumni)}
+                              alt={getPersonName(officer.alumni)}
+                              className="w-16 h-16 rounded-full object-cover ring-2 ring-blue-100 flex-shrink-0 bg-blue-50 shadow-sm"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${positionBadgeClass}`}>
+                                  {officer.position}
+                                </span>
+                                {officer.is_overall_rep && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Overall Rep
+                                  </span>
+                                )}
                               </div>
+                              <h4 className="text-[15px] font-bold text-slate-900 truncate leading-snug">
+                                {getPersonName(officer.alumni)}
+                              </h4>
+                              <p className="text-xs text-slate-500 truncate mt-0.5">
+                                {officer.alumni.email || 'No email provided'}
+                              </p>
                             </div>
-                            <div className="mt-2">
-                              <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-blue-100 text-blue-700 border border-blue-200">
-                                {officer.position}
+                          </div>
+
+                          <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 truncate max-w-[180px]" title={officer.program || officer.alumni.course}>
+                                {officer.program || officer.alumni.course}
+                              </span>
+                              <span className="inline-flex items-center rounded-md bg-amber-50/80 border border-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
+                                Batch {selectedBatch}
                               </span>
                             </div>
-                            <div className="mt-3 space-y-1.5 text-sm text-slate-600">
-                              {officer.alumni.course && (
-                                <p className="truncate"><span className="font-medium text-slate-700">Course:</span> {officer.alumni.course}</p>
-                              )}
-                              {(officer.alumni.current_position || officer.alumni.company) && (
-                                <p className="truncate">
-                                  <span className="font-medium text-slate-700">Work:</span>{' '}
-                                  {officer.alumni.current_position || 'Unspecified'}
-                                  {officer.alumni.company ? ` at ${officer.alumni.company}` : ''}
-                                </p>
-                              )}
-                            </div>
+
                             {isTeacher && (
-                              <button
-                                onClick={() => setConfirmModal({ isOpen: true, title: 'Remove Officer', message: 'Are you sure you want to remove this officer?', onConfirm: async () => { await handleRemoveOfficer(officer.id); }, type: 'danger' })}
-                                className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:border-red-300 hover:bg-red-100 transition-colors"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
-                                  <path fillRule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" />
-                                </svg>
-                                Remove Officer
-                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditOfficerModal(officer)}
+                                  title="Edit officer"
+                                  aria-label="Edit officer"
+                                  className="inline-flex items-center justify-center h-8 w-8 rounded-lg text-slate-400 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                                >
+                                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                                  </svg>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmModal({ isOpen: true, title: 'Remove Officer', message: 'Are you sure you want to remove this officer?', onConfirm: async () => { await handleRemoveOfficer(officer.id); }, type: 'danger' })}
+                                  title="Remove officer"
+                                  aria-label="Remove officer"
+                                  className="inline-flex items-center justify-center h-8 w-8 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                                >
+                                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                                    <path fillRule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" />
+                                  </svg>
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2285,7 +2601,7 @@ const AlumniDirectory = () => {
                   selectedLabel={getLevelLabel(selectedLevel)}
                   selectedValue={selectedLevel}
                   icon={<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l9 5-9 5-9-5 9-5zm0 8l7.5-4.167V15L12 20l-7.5-5.167V6.833L12 11zm0 2.25L7.5 12v2.5L12 17l4.5-2.5V12L12 13.25z" /></svg>}
-                  sections={[{ key: 'levels', title: 'Levels', items: sharedLevelOptions.filter((option) => option.value).map((option) => ({ value: option.value, label: option.label })) }]}
+                  sections={[{ key: 'levels', title: 'Levels', items: scopedLevelOptions.map((option) => ({ value: option.value, label: option.label })) }]}
                   onSelect={(value) => {
                     setSelectedLevel((prev) => {
                       const nextLevel = prev === value ? '' : value;
@@ -2364,7 +2680,7 @@ const AlumniDirectory = () => {
                   buttonLabel="All Program"
                   selectedLabel={getGroupLabel(selectedGroup)}
                   selectedValue={selectedGroup}
-                  icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
+                  icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
                   sections={filterCourseSections}
                   onSelect={(value) => {
                     setSelectedGroup((prev) => (prev === value ? '' : value));
@@ -2380,7 +2696,7 @@ const AlumniDirectory = () => {
                 buttonLabel="All Program"
                 selectedLabel={getGroupLabel(selectedGroup)}
                 selectedValue={selectedGroup}
-                icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
+                icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
                 sections={filterCourseSections}
                 onSelect={(value) => setSelectedGroup((prev) => (prev === value ? '' : value))}
                 panelTitle={selectedLevel ? `${getLevelLabel(selectedLevel)} Programs` : 'All Program'}
@@ -2410,6 +2726,17 @@ const AlumniDirectory = () => {
 
         {/* Alumni list */}
         <div ref={alumniListRef}>
+          {!loading && !error && isScopedStaff && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 bg-blue-50/70 px-4 py-2.5 sm:px-6">
+              <span className="text-xs font-semibold text-blue-900">Department Scope ({staffScope.roleTitle}):</span>
+              <span className="inline-flex items-center rounded-full bg-white px-2.5 py-0.5 text-xs font-bold text-blue-800 ring-1 ring-blue-200">
+                {staffScope.scopeLabel}
+              </span>
+              <span className="text-xs text-blue-700/80">
+                Viewing and managing strictly graduates in your assigned department/program.
+              </span>
+            </div>
+          )}
           {!loading && !error && !isTeacher && !hasExplicitFilter && defaultScopeLabels.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 bg-slate-50/70 px-4 py-2.5 sm:px-6">
               <span className="text-xs font-medium text-slate-500">Showing your batchmates:</span>
@@ -2493,31 +2820,75 @@ const AlumniDirectory = () => {
                     </div>
                     <div className="min-w-0 flex-1">
                       <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-blue-600 transition-colors sm:text-base" title={fullName}>{fullName}</h3>
-                      {fieldIsPublic(a, 'isCoursePublic', 'is_course_public') && a.course ? (
-                        <p className="truncate text-xs font-semibold text-slate-500 mt-0.5" title={a.course}>
-                          {a.course}
-                        </p>
-                      ) : (
-                        <p className="text-xs font-medium text-slate-400 mt-0.5 italic">
-                          Course hidden
-                        </p>
-                      )}
-                      <div className="flex flex-wrap gap-1.5 mt-2">
-                        {fieldIsPublic(a, 'isEducationHistoryPublic', 'is_education_history_public') && a.level ? (
-                          <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 uppercase tracking-wide">
-                            {getLevelLabel(a.level)}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
-                            Level hidden
-                          </span>
-                        )}
-                        {a.batch && (
-                          <span className="inline-flex items-center rounded bg-amber-50/80 border border-amber-100/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 uppercase tracking-wide">
-                            Batch {a.batch}
-                          </span>
-                        )}
-                      </div>
+                      {(() => {
+                        const isEduPublic = fieldIsPublic(a, 'isEducationHistoryPublic', 'is_education_history_public');
+                        const canShowCourse = fieldIsPublic(a, 'isCoursePublic', 'is_course_public') || isEduPublic;
+                        const CARD_LEVEL_ORDER = ['GRAD_SCHOOL', 'COLLEGE', 'ETEEAP', 'SENIOR_HIGH', 'SENIOR_HIGH_SCHOOL', 'HIGH_SCHOOL', 'NIGHT_HIGH', 'INTEGRATED_SCHOOL'];
+
+                        const pickLatestEdu = (list) =>
+                          list.reduce((best, cur) => {
+                            if (!best) return cur;
+                            const bestBatch = Number(best?.batch || best?.graduationYear || 0) || 0;
+                            const curBatch = Number(cur?.batch || cur?.graduationYear || 0) || 0;
+                            if (curBatch !== bestBatch) return curBatch > bestBatch ? cur : best;
+                            const bestRank = CARD_LEVEL_ORDER.indexOf(String(best?.level || '').trim().toUpperCase());
+                            const curRank = CARD_LEVEL_ORDER.indexOf(String(cur?.level || '').trim().toUpperCase());
+                            const safeBestRank = bestRank === -1 ? CARD_LEVEL_ORDER.length : bestRank;
+                            const safeCurRank = curRank === -1 ? CARD_LEVEL_ORDER.length : curRank;
+                            return safeCurRank <= safeBestRank ? cur : best;
+                          }, null);
+
+                        const rawEduList = Array.isArray(a.educationHistory) ? a.educationHistory : [];
+                        let displayEdu = null;
+                        if (rawEduList.length > 1 && (selectedLevel || selectedGroup || selectedBatch)) {
+                          const targetLvl = selectedLevel ? String(selectedLevel).trim().toUpperCase() : '';
+                          const targetProg = selectedGroup ? String(selectedGroup).trim().toUpperCase() : '';
+                          const targetBatch = selectedBatch ? String(selectedBatch).trim() : '';
+                          const matchedEdu = rawEduList.filter((e) => {
+                            const lvlOk = !targetLvl || String(e?.level || '').trim().toUpperCase() === targetLvl;
+                            const progOk = !targetProg || String(e?.program || e?.course || '').trim().toUpperCase() === targetProg;
+                            const batchOk = !targetBatch || String(e?.batch ?? '').trim() === targetBatch;
+                            return lvlOk && progOk && batchOk;
+                          });
+                          displayEdu = matchedEdu.length > 0 ? pickLatestEdu(matchedEdu) : pickLatestEdu(rawEduList);
+                        } else if (rawEduList.length > 0) {
+                          displayEdu = pickLatestEdu(rawEduList);
+                        }
+
+                        const latestProgram = String(displayEdu?.program || displayEdu?.course || a.course || '').trim();
+                        const latestLevel = displayEdu?.level || a.level || '';
+                        const latestBatch = displayEdu?.batch || a.batch || '';
+
+                        return (
+                          <>
+                            {canShowCourse && latestProgram ? (
+                              <p className="truncate text-xs font-semibold text-slate-500 mt-0.5" title={latestProgram}>
+                                {latestProgram}
+                              </p>
+                            ) : (
+                              <p className="text-xs font-medium text-slate-400 mt-0.5 italic">
+                                Program hidden
+                              </p>
+                            )}
+                            <div className="flex flex-wrap gap-1.5 mt-2">
+                              {isEduPublic && latestLevel ? (
+                                <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 uppercase tracking-wide">
+                                  {getLevelLabel(latestLevel)}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center rounded bg-slate-50 border border-slate-200/60 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
+                                  Level hidden
+                                </span>
+                              )}
+                              {latestBatch && (
+                                <span className="inline-flex items-center rounded bg-amber-50/80 border border-amber-100/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 uppercase tracking-wide">
+                                  Batch {latestBatch}
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -2572,7 +2943,7 @@ const AlumniDirectory = () => {
                   <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6 mr-2 text-blue-600" viewBox="0 0 20 20" fill="currentColor">
                     <path d="M8 9a3 3 0 100-6 3 3 0 000 6zM8 11a6 6 0 016 6H2a6 6 0 016-6zM16 7a1 1 0 10-2 0v1h-1a1 1 0 100 2h1v1a1 1 0 102 0v-1h1a1 1 0 100-2h-1V7z" />
                   </svg>
-                  Assign Officer
+                  {editingOfficerId ? 'Edit Officer' : 'Assign Officer'}
                 </h3>
               </div>
 
@@ -2585,8 +2956,9 @@ const AlumniDirectory = () => {
                     <input
                       type="number"
                       value={officerForm.batch}
-                      onChange={(e) => setOfficerForm({ ...officerForm, batch: e.target.value })}
-                      className="w-full px-4 py-3 text-sm rounded-lg border border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-colors"
+                      onChange={(e) => setOfficerForm((prev) => ({ ...prev, batch: e.target.value, alumni_id: '', position: '' }))}
+                      disabled={Boolean(editingOfficerId)}
+                      className={`w-full px-4 py-3 text-sm rounded-lg border border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-colors ${editingOfficerId ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : ''}`}
                       placeholder="e.g., 2015"
                       required
                     />
@@ -2594,38 +2966,61 @@ const AlumniDirectory = () => {
 
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Alumni <span className="text-red-500">*</span>
+                      Assigned Program <span className="text-red-500">*</span>
                     </label>
-                    <select
-                      value={officerForm.alumni_id}
-                      onChange={(e) => setOfficerForm({ ...officerForm, alumni_id: e.target.value })}
-                      className="app-select"
-                      required
-                    >
-                      <option value="">Select an alumni</option>
-                      {alumni
-                        .filter(a => {
-                          // Filter by batch
-                          if (officerForm.batch && a.batch !== parseInt(officerForm.batch)) return false;
-                          // Exclude alumni who are already assigned as officers
-                          const isAlreadyOfficer = batchOfficers.some(officer => officer.alumni_id === parseInt(a.id));
-                          return !isAlreadyOfficer;
-                        })
-                        .map(a => (
-                          <option key={a.id} value={a.id}>
-                            {a.firstName} {a.lastName} - Batch {a.batch}
+                    <FilterMenu
+                      menuRef={officerProgramMenuRef}
+                      isOpen={showOfficerProgramMenu}
+                      setIsOpen={setShowOfficerProgramMenu}
+                      buttonLabel="Select Program"
+                      selectedLabel={officerForm.program ? getCourseLabel(officerForm.program) : 'Select a program'}
+                      selectedValue={officerForm.program}
+                      icon={<svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" /></svg>}
+                      sections={scopedProgramSections}
+                      onSelect={(value) => {
+                        setOfficerForm((prev) => ({
+                          ...prev,
+                          program: value,
+                          alumni_id: editingOfficerId ? prev.alumni_id : '',
+                          position: editingOfficerId ? prev.position : ''
+                        }));
+                        setShowOfficerProgramMenu(false);
+                      }}
+                      panelTitle="Assigned Program"
+                      panelWidthClass="w-full"
+                      panelMaxHeightClass="max-h-60"
+                      alignClass="left-0"
+                      disabled={Boolean(lockedSingleProgram)}
+                    />
+                  </div>
+
+                  {!editingOfficerId && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Alumni <span className="text-red-500">*</span>
+                      </label>
+                      <select
+                        value={officerForm.alumni_id}
+                        onChange={(e) => setOfficerForm((prev) => ({ ...prev, alumni_id: e.target.value }))}
+                        className="app-select"
+                        required
+                        disabled={!officerForm.program}
+                      >
+                        <option value="">{officerForm.program ? 'Select an alumni' : 'Select a program first'}</option>
+                        {availableOfficerAlumni.map((alumnus) => (
+                          <option key={alumnus.id} value={alumnus.id}>
+                            {alumnus.firstName} {alumnus.lastName} - Batch {alumnus.batch}
                           </option>
                         ))}
-                    </select>
-                    {alumni.filter(a => !officerForm.batch || a.batch === parseInt(officerForm.batch)).length > 0 &&
-                      alumni.filter(a => {
-                        if (officerForm.batch && a.batch !== parseInt(officerForm.batch)) return false;
-                        const isAlreadyOfficer = batchOfficers.some(officer => officer.alumni_id === parseInt(a.id));
-                        return !isAlreadyOfficer;
-                      }).length === 0 && (
-                        <p className="text-xs text-amber-600 mt-1">All alumni in this batch are already assigned as officers.</p>
+                      </select>
+                      {officerForm.program && officerForm.batch && officerBatchAlumni.length === 0 && (
+                        <p className="text-xs text-amber-600 mt-1">No alumni found for this batch and program.</p>
                       )}
-                  </div>
+                      {officerBatchAlumni.length > 0 && availableOfficerAlumni.length === 0 && (
+                        <p className="text-xs text-amber-600 mt-1">All matching alumni already hold this position for this program.</p>
+                      )}
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">
@@ -2633,20 +3028,25 @@ const AlumniDirectory = () => {
                     </label>
                     <select
                       value={officerForm.position}
-                      onChange={(e) => setOfficerForm({ ...officerForm, position: e.target.value })}
+                      onChange={(e) => setOfficerForm((prev) => ({
+                        ...prev,
+                        position: e.target.value,
+                        alumni_id: editingOfficerId ? prev.alumni_id : ''
+                      }))}
                       className="app-select"
                       required
                     >
                       <option value="">Select a position</option>
-                      {['President', 'Vice President', 'Secretary', 'Treasurer', 'Auditor', 'Public Relations Officer', 'Business Manager']
-                        .filter(position => !batchOfficers.some(officer => officer.position === position))
-                        .map(position => (
+                      {BATCH_OFFICER_POSITIONS
+                        .filter((position) => !assignmentBatchOfficers.some((officer) => (
+                          officer.id !== editingOfficerId &&
+                          officer.position === position &&
+                          String(officer.program || officer.alumni?.course || '').trim().toLowerCase() === String(officerForm.program || '').trim().toLowerCase()
+                        )))
+                        .map((position) => (
                           <option key={position} value={position}>{position}</option>
                         ))}
                     </select>
-                    {batchOfficers.length >= 7 && (
-                      <p className="text-xs text-amber-600 mt-1">All positions for this batch are filled.</p>
-                    )}
                   </div>
                 </div>
 
@@ -2654,7 +3054,10 @@ const AlumniDirectory = () => {
                   <button
                     type="button"
                     disabled={isAssigningOfficer}
-                    onClick={() => setShowAssignOfficerModal(false)}
+                    onClick={() => {
+                      setShowAssignOfficerModal(false);
+                      setEditingOfficerId(null);
+                    }}
                     className="flex-1 px-5 py-2.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     Cancel
@@ -2670,10 +3073,10 @@ const AlumniDirectory = () => {
                           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                           <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
                         </svg>
-                        Assigning...
+                        {editingOfficerId ? 'Saving...' : 'Assigning...'}
                       </>
                     ) : (
-                      'Assign Officer'
+                      editingOfficerId ? 'Save Changes' : 'Assign Officer'
                     )}
                   </button>
                 </div>

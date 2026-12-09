@@ -44,6 +44,7 @@ class AlumniService {
     return raw
       .map((entry) => ({
         level: entry?.level || "",
+        program: entry?.program || entry?.course || "",
         batch: entry?.batch ?? "",
         graduationYear: entry?.graduationYear ?? entry?.graduation_year ?? "",
       }))

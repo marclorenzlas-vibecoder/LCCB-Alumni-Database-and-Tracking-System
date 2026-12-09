@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { getImageUrl } from '../config/apiBaseUrl';
 import { authService } from '../services/authService';
 import careerService from '../services/careerService';
@@ -7,7 +7,9 @@ import { realtimeClient } from '../services/realtimeClient';
 import { toast } from 'react-toastify';
 import UserLayout from './UserLayout';
 import ConfirmModal from './ConfirmModal';
+import FilterMenu from './FilterMenu';
 import LocationMapPicker from './LocationMapPicker';
+import { groupSectionDefinitions } from '../config/groupSections';
 
 const levelLabelMap = {
   INTEGRATED_SCHOOL: 'Integrated School',
@@ -45,6 +47,7 @@ const formatDateOfBirth = (value) => {
 
 const createEducationEntry = (entry = {}) => ({
   level: entry.level || '',
+  program: entry.program || '',
   batch: entry.batch ?? '',
   graduationYear: entry.graduationYear ?? entry.graduation_year ?? ''
 });
@@ -54,13 +57,18 @@ const DEFAULT_BATCH_OPTIONS = Array.from({ length: 60 }, (_, index) => String(ne
 const normalizeEducationHistory = (alumni = {}) => {
   const rawHistory = alumni.educationHistory || alumni.education_history;
   if (Array.isArray(rawHistory) && rawHistory.length > 0) {
-    return rawHistory.map((entry) => createEducationEntry(entry));
+    const mapped = rawHistory.map((entry) => createEducationEntry(entry));
+    if (alumni.course && mapped.every((entry) => !entry.program)) {
+      mapped[0] = { ...mapped[0], program: alumni.course };
+    }
+    return mapped;
   }
 
-  if (alumni.level || alumni.batch || alumni.graduationYear || alumni.graduation_year) {
+  if (alumni.level || alumni.batch || alumni.graduationYear || alumni.graduation_year || alumni.course) {
     return [
       createEducationEntry({
         level: alumni.level,
+        program: alumni.course,
         batch: alumni.batch,
         graduationYear: alumni.graduationYear || alumni.graduation_year
       })
@@ -72,7 +80,13 @@ const normalizeEducationHistory = (alumni = {}) => {
 
 const getPrimaryEducation = (history = []) => {
   const validEntries = history.filter((entry) => entry.level);
-  return validEntries.length > 0 ? validEntries[validEntries.length - 1] : createEducationEntry();
+  if (validEntries.length === 0) return createEducationEntry();
+  return validEntries.reduce((best, cur) => {
+    if (!best) return cur;
+    const bestBatch = Number(best.batch || best.graduationYear || 0) || 0;
+    const curBatch = Number(cur.batch || cur.graduationYear || 0) || 0;
+    return curBatch >= bestBatch ? cur : best;
+  }, null);
 };
 
 const getDisplayClassYear = (alumni = {}, fallback = '') => (
@@ -108,7 +122,8 @@ const syncPrimaryEducationWithGraduationYear = (history = [], graduationYear = '
 
 const formatEducationHistoryLine = (entry, fallbackClassYear = '') => {
   const classYear = entry.graduationYear || entry.graduation_year || fallbackClassYear || entry.batch;
-  return `${formatLevelLabel(entry.level)}${classYear ? `, Class ${classYear}` : entry.batch ? `, Batch ${entry.batch}` : ''}`;
+  const programPart = entry.program ? ` • ${entry.program}` : '';
+  return `${formatLevelLabel(entry.level)}${programPart}${classYear ? `, Class ${classYear}` : entry.batch ? `, Batch ${entry.batch}` : ''}`;
 };
 
 const readResponseBody = async (response) => {
@@ -345,6 +360,38 @@ const Profile = () => {
     skills: ''
   });
   const [privacySettings, setPrivacySettings] = useState(DEFAULT_PRIVACY_SETTINGS);
+  const [openProgramMenuIndex, setOpenProgramMenuIndex] = useState(null);
+  const programMenuRefs = useRef({});
+
+  const programSections = useMemo(
+    () =>
+      groupSectionDefinitions.map((sec) => ({
+        key: sec.key,
+        title: sec.title,
+        gridClassName: sec.gridClassName || 'grid gap-2 sm:grid-cols-2',
+        items: (sec.items || []).map((item) => ({ value: item.value, label: item.label })),
+      })),
+    []
+  );
+
+  useEffect(() => {
+    if (openProgramMenuIndex === null) return undefined;
+    const handlePointerDown = (event) => {
+      const activeNode = programMenuRefs.current[openProgramMenuIndex];
+      if (activeNode && !activeNode.contains(event.target)) {
+        setOpenProgramMenuIndex(null);
+      }
+    };
+    const handleEscape = (event) => {
+      if (event.key === 'Escape') setOpenProgramMenuIndex(null);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [openProgramMenuIndex]);
 
   const [loading, setLoading] = useState(false);
   const [socialLinks, setSocialLinks] = useState([]);
@@ -891,6 +938,12 @@ const Profile = () => {
         .map((entry) => createEducationEntry(entry))
         .filter((entry) => entry.level);
       const primaryEducation = getPrimaryEducation(cleanedEducationHistory);
+      const primaryProgram =
+        primaryEducation?.program ||
+        [...cleanedEducationHistory].reverse().find((entry) => entry.program)?.program ||
+        educationHistory.find((entry) => entry.program)?.program ||
+        formData.course ||
+        '';
       formDataToSend.append('username', formData.username);
       formDataToSend.append('email', formData.email);
       
@@ -901,7 +954,7 @@ const Profile = () => {
       formDataToSend.append('studentId', formData.studentId || '');
       formDataToSend.append('dateOfBirth', formData.dateOfBirth || '');
       formDataToSend.append('level', primaryEducation.level || '');
-      formDataToSend.append('course', formData.course);
+      formDataToSend.append('course', primaryProgram);
       formDataToSend.append('batch', primaryEducation.batch || '');
       formDataToSend.append('graduationYear', formData.graduationYear || '');
       formDataToSend.append('educationHistory', JSON.stringify(cleanedEducationHistory));
@@ -914,7 +967,7 @@ const Profile = () => {
       formDataToSend.append('skills', formData.skills);
       formDataToSend.append('isStudentIdPublic', String(privacySettings.isStudentIdPublic));
       formDataToSend.append('isDateOfBirthPublic', String(privacySettings.isDateOfBirthPublic));
-      formDataToSend.append('isCoursePublic', String(privacySettings.isCoursePublic));
+      formDataToSend.append('isCoursePublic', String(privacySettings.isEducationHistoryPublic));
       formDataToSend.append('isGraduationYearPublic', String(privacySettings.isGraduationYearPublic));
       formDataToSend.append('isEducationHistoryPublic', String(privacySettings.isEducationHistoryPublic));
       formDataToSend.append('isEmailPublic', String(privacySettings.isEmailPublic));
@@ -984,6 +1037,11 @@ const Profile = () => {
       };
       
       localStorage.setItem('user', JSON.stringify(updatedUser));
+      try {
+        localStorage.removeItem('lccb_cached_alumni_list');
+        localStorage.removeItem('lccb_cached_alumni_list_v2');
+        window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: updatedUser }));
+      } catch {}
       setUser(updatedUser);
       setEducationHistory(finalEducationHistory.length > 0 ? finalEducationHistory : [createEducationEntry()]);
       setPrivacySettings(privacySettings);
@@ -1003,7 +1061,7 @@ const Profile = () => {
           lastName: 'Last Name',
           studentId: 'Student ID',
           level: 'Level',
-          course: 'Course',
+          course: 'Program',
           batch: 'Batch',
           graduationYear: 'Graduation Year',
           currentPosition: 'Current Position',
@@ -1536,29 +1594,6 @@ const Profile = () => {
                   <div>
                     <div className="mb-2 flex items-center justify-between gap-3">
                       <label className="block text-sm font-medium text-gray-700">
-                        Course
-                      </label>
-                      <PrivacyToggle
-                        label="Course"
-                        isPublic={privacySettings.isCoursePublic}
-                        onToggle={() => togglePrivacy('isCoursePublic')}
-                      />
-                    </div>
-                    <input
-                      type="text"
-                      name="course"
-                      value={formData.course}
-                      onChange={handleChange}
-                      placeholder="e.g., Bachelor of Science in Computer Science"
-                      className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-colors disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
-                      disabled={isFieldDisabled('course')}
-                    />
-                    {renderUnlockMessage('course')}
-                  </div>
-
-                  <div>
-                    <div className="mb-2 flex items-center justify-between gap-3">
-                      <label className="block text-sm font-medium text-gray-700">
                         Graduation Year
                       </label>
                       <PrivacyToggle
@@ -1681,20 +1716,23 @@ const Profile = () => {
                       onClick={addEducationHistoryEntry}
                       className="app-secondary-button px-3 py-1.5 text-sm"
                     >
-                      Add Level & Batch
+                      Add New
                     </button>
                   </div>
                   <div className="space-y-3">
                     {educationHistory.map((entry, index) => {
                       const isEduLocked = entry.level ? isFieldDisabled('education_' + entry.level) : false;
                       return (
-                        <div key={`edu-${index}`} className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5 p-3 rounded-lg border border-gray-200 bg-gray-50">
+                        <div
+                          key={`edu-${index}`}
+                          className="grid grid-cols-1 sm:grid-cols-3 gap-x-3 gap-y-1.5 p-3 rounded-lg border border-gray-200 bg-gray-50"
+                        >
                           <div>
                             <label className="block text-xs font-medium text-gray-600 mb-1">Level</label>
                             <select
                               value={entry.level}
                               onChange={(e) => handleEducationHistoryChange(index, 'level', e.target.value)}
-                              className="app-select disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
+                              className="app-select h-[46px] disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
                               disabled={isEduLocked}
                             >
                               <option value="">Select Level</option>
@@ -1719,11 +1757,51 @@ const Profile = () => {
                             </select>
                           </div>
                           <div>
+                            <label className="block text-xs font-medium text-gray-600 mb-1">Program</label>
+                            <FilterMenu
+                              menuRef={(node) => {
+                                if (node) {
+                                  programMenuRefs.current[index] = node;
+                                } else {
+                                  delete programMenuRefs.current[index];
+                                }
+                              }}
+                              isOpen={openProgramMenuIndex === index}
+                              setIsOpen={(next) => {
+                                setOpenProgramMenuIndex((prev) => {
+                                  const resolved = typeof next === 'function' ? next(prev === index) : next;
+                                  return resolved ? index : null;
+                                });
+                              }}
+                              buttonLabel="Select Program"
+                              selectedLabel={entry.program || 'Select Program'}
+                              selectedValue={entry.program || ''}
+                              icon={
+                                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" />
+                                </svg>
+                              }
+                              sections={programSections}
+                              onSelect={(value) => {
+                                handleEducationHistoryChange(index, 'program', value);
+                                if (index === 0 || !formData.course) {
+                                  setFormData((prev) => ({ ...prev, course: value }));
+                                }
+                                setOpenProgramMenuIndex(null);
+                              }}
+                              panelTitle="Select Program"
+                              menuWidthClass="w-full"
+                              panelWidthClass="w-full sm:w-96"
+                              alignClass="left-0"
+                              buttonClassName="mt-1 h-[46px] !rounded-2xl !border-slate-200 !py-0 px-3.5"
+                            />
+                          </div>
+                          <div>
                             <label className="block text-xs font-medium text-gray-600 mb-1">Batch</label>
                             <select
                               value={entry.batch}
                               onChange={(e) => handleEducationHistoryChange(index, 'batch', e.target.value)}
-                              className="app-select disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
+                              className="app-select h-[46px] disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
                               disabled={isEduLocked}
                             >
                               <option value="">Select Batch</option>
@@ -1732,7 +1810,7 @@ const Profile = () => {
                               ))}
                             </select>
                           </div>
-                          <div className="sm:col-span-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mt-0">
+                          <div className="sm:col-span-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mt-0">
                             <div>
                               {entry.level ? (
                                 renderUnlockMessage('education_' + entry.level)
@@ -2417,18 +2495,6 @@ const Profile = () => {
                       />
                     </div>
                     <p className="text-lg text-gray-900">{formatDateOfBirth(profileAlumni.dateOfBirth || profileAlumni.date_of_birth || formData.dateOfBirth)}</p>
-                  </div>
-                  <div>
-                    <div className="mb-1 flex items-center justify-between gap-3">
-                      <label className="block text-sm font-medium text-gray-500">Course</label>
-                      <PrivacyToggle
-                        label="Course"
-                        isPublic={privacySettings.isCoursePublic}
-                        onToggle={() => togglePrivacy('isCoursePublic')}
-                        disabled
-                      />
-                    </div>
-                    <p className="text-lg text-gray-900">{profileAlumni.course || formData.course || 'Not set'}</p>
                   </div>
                   <div>
                     <div className="mb-1 flex items-center justify-between gap-3">

@@ -10,6 +10,62 @@ const { broadcastUpdate } = require('../services/realtimeService');
 const { buildChangeSet, recordActivity } = require('../services/activityLogService');
 const { uploadToSupabase } = require('../services/storageService');
 const { syncTableSequence } = require('../services/dbSequenceService');
+const { getRequestStaffScope, normalizeProgramAlias } = require('../utils/staffScope');
+
+const normalizeEventProgram = (value) => {
+  const trimmed = String(value || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'all' || trimmed.toLowerCase() === 'all programs') {
+    return null;
+  }
+  return trimmed;
+};
+
+const getAlumniEducationHistory = async (alumniId) => {
+  try {
+    return await prisma.$queryRawUnsafe(
+      'SELECT batch, program, level FROM alumni_education_history WHERE alumni_id = $1',
+      Number(alumniId)
+    );
+  } catch {
+    return [];
+  }
+};
+
+const doesAlumniMatchEvent = (alumni, educationHistory, event) => {
+  const reqBatch = event?.target_batch ? Number(event.target_batch) : null;
+  const reqProgram = normalizeEventProgram(event?.target_program);
+
+  if (!reqBatch && !reqProgram) return true;
+  if (!alumni) return false;
+
+  const targetProgramNorm = reqProgram ? normalizeProgramAlias(reqProgram) : null;
+  const primaryBatch = alumni.batch ? Number(alumni.batch) : null;
+  const primaryProgramNorm = alumni.course ? normalizeProgramAlias(alumni.course) : null;
+  const historyRows = Array.isArray(educationHistory) ? educationHistory : [];
+
+  if (reqBatch && targetProgramNorm) {
+    if (primaryBatch === reqBatch && primaryProgramNorm === targetProgramNorm) {
+      return true;
+    }
+    return historyRows.some((row) => {
+      const rowBatch = row?.batch ? Number(row.batch) : null;
+      const rowProgramNorm = row?.program ? normalizeProgramAlias(row.program) : null;
+      return rowBatch === reqBatch && (rowProgramNorm === targetProgramNorm || (!rowProgramNorm && primaryProgramNorm === targetProgramNorm));
+    });
+  }
+
+  if (reqBatch) {
+    if (primaryBatch === reqBatch) return true;
+    return historyRows.some((row) => row?.batch && Number(row.batch) === reqBatch);
+  }
+
+  if (targetProgramNorm) {
+    if (primaryProgramNorm === targetProgramNorm) return true;
+    return historyRows.some((row) => row?.program && normalizeProgramAlias(row.program) === targetProgramNorm);
+  }
+
+  return true;
+};
 
 // ensure uploads/events exists
 const eventsDir = path.join(__dirname, '../../uploads/events');
@@ -125,7 +181,7 @@ const runUpload = (req, res, next) => {
 // Create new event
 router.post('/', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => {
   try {
-    const { name, description, date, location, sendNotification, notifyBatch, targetBatch } = req.body;
+    const { name, description, date, location, sendNotification, notifyBatch, targetBatch, targetProgram, target_program } = req.body;
 
     if (!name) {
       return res.status(400).json({ 
@@ -137,13 +193,39 @@ router.post('/', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => 
     const imagePath = req.file ? await uploadToSupabase(req.file, 'events') : null;
     const shouldNotify = sendNotification === 'true' || sendNotification === true;
     
-    // Safely parse target batch - Officers are strictly restricted to their assigned batch
+    // Safely parse target batch & target program with strict role-based enforcement
     let batchValue = null;
+    let programValue = normalizeEventProgram(targetProgram !== undefined ? targetProgram : target_program);
+
     if (req.isBatchOfficer && !req.isStaff) {
+      // Batch Officers are strictly locked to their assigned batch
       batchValue = req.batchOfficer?.batch ? Number(req.batchOfficer.batch) : null;
+      const officerProgram = normalizeEventProgram(req.batchOfficer?.program || req.batchOfficer?.alumni?.course);
+      if (!officerProgram) {
+        return res.status(400).json({
+          error: 'Your Batch Officer profile does not have an assigned program. Please contact the Alumni Office.'
+        });
+      }
+      programValue = officerProgram;
     } else {
       const rawBatch = targetBatch && targetBatch !== '' && targetBatch !== 'all' ? parseInt(targetBatch, 10) : null;
       batchValue = Number.isInteger(rawBatch) ? rawBatch : null;
+
+      // Staff scope enforcement (Program Heads / Deans / Principals vs Alumni Office)
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+        if (allowedPrograms.length === 1) {
+          programValue = allowedPrograms[0];
+        } else if (allowedPrograms.length > 1) {
+          const allowedNormalized = new Set(allowedPrograms.map((p) => normalizeProgramAlias(p)));
+          if (!programValue || !allowedNormalized.has(normalizeProgramAlias(programValue))) {
+            return res.status(403).json({
+              error: `You can only create events for your assigned program(s): ${allowedPrograms.join(', ')}`
+            });
+          }
+        }
+      }
     }
 
     // Safely parse date
@@ -162,7 +244,8 @@ router.post('/', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => 
       location: location ? location.trim() : null,
       image: imagePath,
       send_notification: shouldNotify,
-      target_batch: batchValue
+      target_batch: batchValue,
+      target_program: programValue
     };
 
     let event;
@@ -194,9 +277,10 @@ router.post('/', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => 
           message: `${event.description || 'A new event has been added!'} ${event.date ? `on ${new Date(event.date).toLocaleDateString()}` : ''}`,
           link: `/events/${event.id}`,
           eventId: event.id,
-          batch: batchToNotify
+          batch: batchToNotify,
+          program: programValue
         });
-        console.log(`Notifications sent for event: ${event.name}${batchToNotify ? ` to Batch ${batchToNotify}` : ' to all alumni'}`);
+        console.log(`Notifications sent for event: ${event.name}${batchToNotify ? ` to Batch ${batchToNotify}` : ''}${programValue ? ` (${programValue})` : ''}`);
       } catch (notifError) {
         console.error('Error sending notifications:', notifError);
         // Don't fail the event creation if notifications fail
@@ -229,17 +313,50 @@ router.post('/', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => 
 router.put('/:id', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, description, date, location, targetBatch } = req.body;
+    const { name, description, date, location, targetBatch, targetProgram, target_program } = req.body;
     const oldEvent = await prisma.event.findUnique({ where: { id: Number(id) } });
 
     if (!oldEvent) {
       return res.status(404).json({ error: 'Event not found' });
     }
 
-    // Batch officers can only edit events belonging to their batch and cannot change target_batch
+    const requestedProgramInput = targetProgram !== undefined ? targetProgram : target_program;
+
+    // Role-based edit authorization
+    let forcedProgramValue = undefined;
     if (req.isBatchOfficer && !req.isStaff) {
-      if (oldEvent.target_batch !== req.batchOfficer?.batch) {
-        return res.status(403).json({ error: 'You can only edit events belonging to your batch' });
+      const officerBatchNum = Number(req.batchOfficer?.batch);
+      const officerProgram = normalizeEventProgram(req.batchOfficer?.program || req.batchOfficer?.alumni?.course);
+
+      if (oldEvent.target_batch !== officerBatchNum) {
+        return res.status(403).json({ error: 'You can only edit events belonging to your assigned batch' });
+      }
+      if (!officerProgram || !oldEvent.target_program || normalizeProgramAlias(oldEvent.target_program) !== normalizeProgramAlias(officerProgram)) {
+        return res.status(403).json({ error: `You can only edit events belonging to ${officerProgram || 'your assigned program'}` });
+      }
+      forcedProgramValue = officerProgram;
+    } else if (req.isStaff) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+        const allowedNormalized = new Set(allowedPrograms.map((p) => normalizeProgramAlias(p)));
+        const existingNorm = oldEvent.target_program ? normalizeProgramAlias(oldEvent.target_program) : null;
+        if (!existingNorm || !allowedNormalized.has(existingNorm)) {
+          return res.status(403).json({
+            error: 'You can only edit events belonging to your assigned program(s)'
+          });
+        }
+        if (allowedPrograms.length === 1) {
+          forcedProgramValue = allowedPrograms[0];
+        } else if (requestedProgramInput !== undefined) {
+          const nextProg = normalizeEventProgram(requestedProgramInput);
+          if (!nextProg || !allowedNormalized.has(normalizeProgramAlias(nextProg))) {
+            return res.status(403).json({
+              error: `You can only assign events to your program(s): ${allowedPrograms.join(', ')}`
+            });
+          }
+          forcedProgramValue = nextProg;
+        }
       }
     }
 
@@ -249,7 +366,12 @@ router.put('/:id', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) =
     if (date !== undefined) updateData.date = date ? new Date(date) : null;
     if (location !== undefined) updateData.location = location ? location.trim() : null;
     if (targetBatch !== undefined && (!req.isBatchOfficer || req.isStaff)) {
-      updateData.target_batch = targetBatch && targetBatch !== '' && targetBatch !== 'all' ? parseInt(targetBatch) : null;
+      updateData.target_batch = targetBatch && targetBatch !== '' && targetBatch !== 'all' ? parseInt(targetBatch, 10) : null;
+    }
+    if (forcedProgramValue !== undefined) {
+      updateData.target_program = forcedProgramValue;
+    } else if (requestedProgramInput !== undefined && (!req.isBatchOfficer || req.isStaff)) {
+      updateData.target_program = normalizeEventProgram(requestedProgramInput);
     }
     
     // Add image path if uploaded
@@ -278,6 +400,7 @@ router.put('/:id', teacherOrOfficerAuthMiddleware, runUpload, async (req, res) =
           { key: 'date', label: 'Date' },
           { key: 'location', label: 'Location' },
           { key: 'target_batch', label: 'Target Batch' },
+          { key: 'target_program', label: 'Target Program' },
           { key: 'image', label: 'Image' }
         ])
       }
@@ -307,10 +430,25 @@ router.delete('/:id', teacherOrOfficerAuthMiddleware, async (req, res) => {
       return res.status(404).json({ error: 'Event not found' });
     }
 
-    // Batch officers can only delete events belonging to their batch
+    // Role-based delete authorization
     if (req.isBatchOfficer && !req.isStaff) {
-      if (eventToDelete.target_batch !== req.batchOfficer?.batch) {
-        return res.status(403).json({ error: 'You can only delete events belonging to your batch' });
+      const officerBatchNum = Number(req.batchOfficer?.batch);
+      const officerProgram = normalizeEventProgram(req.batchOfficer?.program || req.batchOfficer?.alumni?.course);
+      if (eventToDelete.target_batch !== officerBatchNum) {
+        return res.status(403).json({ error: 'You can only delete events belonging to your assigned batch' });
+      }
+      if (!officerProgram || !eventToDelete.target_program || normalizeProgramAlias(eventToDelete.target_program) !== normalizeProgramAlias(officerProgram)) {
+        return res.status(403).json({ error: `You can only delete events belonging to ${officerProgram || 'your assigned program'}` });
+      }
+    } else if (req.isStaff) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+        const allowedNormalized = new Set(allowedPrograms.map((p) => normalizeProgramAlias(p)));
+        const existingNorm = eventToDelete.target_program ? normalizeProgramAlias(eventToDelete.target_program) : null;
+        if (!existingNorm || !allowedNormalized.has(existingNorm)) {
+          return res.status(403).json({ error: 'You can only delete events belonging to your assigned program(s)' });
+        }
       }
     }
 
@@ -378,12 +516,19 @@ router.post('/:id/join', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Event not found' });
     }
 
-    // Batch restriction check
-    if (event.target_batch) {
-      const alumni = await prisma.alumni.findUnique({ where: { id: requestedAlumniId } });
-      if (!alumni || alumni.batch !== event.target_batch) {
+    // Batch & Program restriction check (alumni can still view event details, but only matching alumni can participate)
+    if (event.target_batch || event.target_program) {
+      const alumni = await prisma.alumni.findUnique({
+        where: { id: requestedAlumniId },
+        select: { id: true, batch: true, course: true }
+      });
+      const historyRows = alumni ? await getAlumniEducationHistory(requestedAlumniId) : [];
+      if (!doesAlumniMatchEvent(alumni, historyRows, event)) {
+        const parts = [];
+        if (event.target_program) parts.push(event.target_program);
+        if (event.target_batch) parts.push(`Batch ${event.target_batch}`);
         return res.status(403).json({
-          error: `This event is restricted to Batch ${event.target_batch}. Your batch does not match.`
+          error: `This event is restricted to ${parts.join(' · ')}. You can view details, but only matching alumni can participate.`
         });
       }
     }

@@ -6,6 +6,7 @@ import achievementService from '../services/achievementService';
 import careerService from '../services/careerService';
 import donationService from '../services/donationService';
 import statsService from '../services/statsService';
+import { authService } from '../services/authService';
 import backgroundImage from '../assets/homeimage.jpg';
 import { realtimeClient } from '../services/realtimeClient';
 import NotificationPermissionPopup from './NotificationPermissionPopup';
@@ -248,6 +249,95 @@ const Home = () => {
   const [donations, setDonations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [totals, setTotals] = useState({ alumni: 0, active: 0, events: 0, jobs: 0 });
+  const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUser());
+
+  useEffect(() => {
+    const syncUser = () => setCurrentUser(authService.getCurrentUser());
+    window.addEventListener('auth-user-updated', syncUser);
+    return () => window.removeEventListener('auth-user-updated', syncUser);
+  }, []);
+
+  const myPrograms = React.useMemo(() => {
+    if (!authService.isLoggedIn() || authService.isTeacher()) return [];
+    const seen = new Set();
+    const list = [];
+    const addProgram = (raw) => {
+      const val = String(raw || '').trim();
+      if (!val) return;
+      const key = val.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(val);
+      }
+    };
+
+    const eduLists = [
+      currentUser?.alumni?.educationHistory,
+      currentUser?.alumni?.education_history
+    ];
+    for (const history of eduLists) {
+      if (!Array.isArray(history)) continue;
+      for (const entry of history) {
+        if (entry?.program) {
+          addProgram(entry.program);
+        } else if (String(entry?.level || '').toUpperCase() === 'SENIOR_HIGH') {
+          addProgram('Senior High School');
+        }
+      }
+    }
+
+    addProgram(currentUser?.alumni?.course || currentUser?.course);
+
+    if (list.length === 0) {
+      const level = String(currentUser?.alumni?.level || currentUser?.level || '').toUpperCase();
+      if (level === 'SENIOR_HIGH') addProgram('Senior High School');
+    }
+
+    return list;
+  }, [currentUser]);
+
+  const isHomeJobClosed = useCallback((job) => {
+    if (!job?.application_deadline) return false;
+    const parsed = new Date(job.application_deadline);
+    if (Number.isNaN(parsed.getTime())) return false;
+    const endOfDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 23, 59, 59, 999);
+    return Date.now() > endOfDay.getTime();
+  }, []);
+
+  const getHomeMatchedPrograms = useCallback(
+    (job) => {
+      if (myPrograms.length === 0 || !job || isHomeJobClosed(job)) return [];
+      const progs = Array.isArray(job.target_programs) ? job.target_programs : [];
+      if (progs.length === 0) return [];
+      return myPrograms.filter((mp) =>
+        progs.some((p) => String(p || '').trim().toLowerCase() === mp.toLowerCase())
+      );
+    },
+    [myPrograms, isHomeJobClosed]
+  );
+
+  const doesHomeJobMatchProgram = useCallback(
+    (job) => getHomeMatchedPrograms(job).length > 0,
+    [getHomeMatchedPrograms]
+  );
+
+  const displayedJobs = React.useMemo(() => {
+    return [...jobs]
+      .sort((a, b) => {
+        const aMatch = doesHomeJobMatchProgram(a) ? 1 : 0;
+        const bMatch = doesHomeJobMatchProgram(b) ? 1 : 0;
+        if (bMatch !== aMatch) return bMatch - aMatch;
+
+        const aOpen = isHomeJobClosed(a) ? 0 : 1;
+        const bOpen = isHomeJobClosed(b) ? 0 : 1;
+        if (bOpen !== aOpen) return bOpen - aOpen;
+
+        const timeDiff = new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+        if (timeDiff !== 0) return timeDiff;
+        return Number(b.id || 0) - Number(a.id || 0);
+      })
+      .slice(0, 3);
+  }, [jobs, doesHomeJobMatchProgram, isHomeJobClosed]);
 
 
   useEffect(() => {
@@ -723,7 +813,11 @@ const Home = () => {
           <div className="flex items-center justify-between mb-8">
             <div>
               <h2 className="text-3xl font-bold text-gray-900 mb-2">Career Opportunities</h2>
-              <p className="text-lg text-gray-600">Latest job postings from our network</p>
+              <p className="text-lg text-gray-600">
+                {myPrograms.length > 0 && displayedJobs.some((j) => doesHomeJobMatchProgram(j))
+                  ? `Recommended opportunities for ${myPrograms.length === 1 ? myPrograms[0] : 'your programs'} and latest network postings`
+                  : 'Latest job postings from our network'}
+              </p>
             </div>
             <Link 
               to="/employment" 
@@ -739,39 +833,69 @@ const Home = () => {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-stretch">
               <CardSkeleton count={3} />
             </div>
-          ) : jobs.length === 0 ? (
+          ) : displayedJobs.length === 0 ? (
             <div className="text-center py-8 text-gray-500">No job postings available</div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {jobs.map((job) => {
+              {displayedJobs.map((job) => {
                 const location = job.location || 'Location not set';
-                const department = job.department || 'Department not set';
+                const jobPrograms = Array.isArray(job.target_programs) && job.target_programs.length > 0
+                  ? job.target_programs
+                  : (job.department ? [job.department] : []);
                 const type = job.job_type || 'Employment type not set';
+                const matchedPrograms = getHomeMatchedPrograms(job);
+                const isRecommended = matchedPrograms.length > 0;
                 
                 return (
-                  <div key={job.id} className="bg-white border border-gray-200 rounded-lg p-5 hover:shadow-lg transition-shadow duration-300">
-                    <h3 className="text-lg font-semibold text-gray-900 mb-1">{job.job_title}</h3>
-                    <p className="text-gray-600 mb-3">{job.company}</p>
-                    <div className="space-y-2 mb-4">
-                      <div className="flex items-center text-gray-500 text-sm">
-                        <svg className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                        </svg>
-                        {location}
-                      </div>
-                      <div className="flex items-center text-gray-500 text-sm">
-                        <svg className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 13.255A23.931 23.931 0 0112 15c-3.183 0-6.22-.62-9-1.745M16 6V4a2 2 0 00-2-2h-4a2 2 0 00-2 2v2m4 6h.01M5 20h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-                        </svg>
-                        {department}
-                      </div>
-                      <div className="flex items-center text-gray-500 text-sm">
-                        <svg className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                        </svg>
-                        {type}
+                  <div
+                    key={job.id}
+                    onClick={() => navigate(`/employment?jobId=${job.id}`)}
+                    className={`bg-white border rounded-lg p-5 hover:shadow-lg transition-all duration-300 cursor-pointer flex flex-col justify-between ${
+                      isRecommended ? 'border-indigo-200 ring-1 ring-indigo-100' : 'border-gray-200'
+                    }`}
+                  >
+                    <div>
+                      {isRecommended && (
+                        <div className="mb-2">
+                          <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200/80">
+                            Recommended for {matchedPrograms.join(', ')}
+                          </span>
+                        </div>
+                      )}
+                      <h3 className="text-lg font-semibold text-gray-900 mb-1 hover:text-blue-800 transition-colors">{job.job_title}</h3>
+                      <p className="text-gray-600 mb-3">{job.company}</p>
+                      <div className="space-y-2 mb-3">
+                        <div className="flex items-center text-gray-500 text-sm">
+                          <svg className="h-4 w-4 mr-2 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                          </svg>
+                          <span className="truncate">{location}</span>
+                        </div>
+                        <div className="flex items-center text-gray-500 text-sm">
+                          <svg className="h-4 w-4 mr-2 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                          </svg>
+                          <span>{type}</span>
+                        </div>
                       </div>
                     </div>
+                    {jobPrograms.length > 0 && (
+                      <div className="pt-3 border-t border-gray-100 flex flex-wrap gap-1.5">
+                        {jobPrograms.slice(0, 3).map((prog) => (
+                          <span
+                            key={prog}
+                            className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-800 ring-1 ring-blue-200/80"
+                          >
+                            {prog}
+                          </span>
+                        ))}
+                        {jobPrograms.length > 3 && (
+                          <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600">
+                            +{jobPrograms.length - 3}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}

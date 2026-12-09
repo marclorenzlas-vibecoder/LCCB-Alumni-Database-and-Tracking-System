@@ -1,5 +1,6 @@
 const prisma = require('../config/prisma');
 const { broadcastUpdate } = require('./realtimeService');
+const { normalizeProgramAlias } = require('../utils/staffScope');
 
 
 /**
@@ -12,7 +13,7 @@ const { broadcastUpdate } = require('./realtimeService');
  * @param {number} batch - Optional batch number to filter alumni (null = all alumni)
  * @returns {Promise<number>} Number of notifications created
  */
-async function createNotifications({ type, title, message, link, eventId = null, batch = null, senderName = null, senderProfileImage = null, amountLabel = null, campaignName = null, donationKind = null }) {
+async function createNotifications({ type, title, message, link, eventId = null, batch = null, program = null, senderName = null, senderProfileImage = null, amountLabel = null, campaignName = null, donationKind = null }) {
   try {
     // Build query to get users with notifications enabled
     const userQuery = {
@@ -32,21 +33,73 @@ async function createNotifications({ type, title, message, link, eventId = null,
       userQuery.notify_jobs = true;
     }
 
+    const normalizedTargetProgram =
+      program && String(program).trim() && String(program).trim().toLowerCase() !== 'all'
+        ? normalizeProgramAlias(program)
+        : null;
+    const targetBatchNum = batch ? Number(batch) : null;
 
-    // If batch is specified, filter by batch
     let usersToNotify;
-    if (batch) {
-      // Get users through their alumni profile with specific batch
-      usersToNotify = await prisma.user.findMany({
+    if (targetBatchNum || normalizedTargetProgram) {
+      const candidateUsers = await prisma.user.findMany({
         where: {
           ...userQuery,
-          alumni: {
-            batch: batch
-          }
+          alumni: { isNot: null }
         },
         select: {
-          id: true
+          id: true,
+          alumni: {
+            select: {
+              id: true,
+              batch: true,
+              course: true
+            }
+          }
         }
+      });
+
+      const alumniIds = candidateUsers.map((u) => u.alumni?.id).filter(Boolean);
+      const historyByAlumniId = new Map();
+      if (alumniIds.length > 0) {
+        try {
+          const historyRows = await prisma.$queryRawUnsafe(
+            'SELECT alumni_id, batch, program FROM alumni_education_history WHERE alumni_id = ANY($1::int[])',
+            alumniIds
+          );
+          for (const row of historyRows || []) {
+            const aId = Number(row.alumni_id);
+            if (!historyByAlumniId.has(aId)) historyByAlumniId.set(aId, []);
+            historyByAlumniId.get(aId).push(row);
+          }
+        } catch {
+          // Table might not exist in older environments
+        }
+      }
+
+      usersToNotify = candidateUsers.filter((u) => {
+        const al = u.alumni;
+        if (!al) return false;
+        const primaryBatch = al.batch ? Number(al.batch) : null;
+        const primaryProgram = al.course ? normalizeProgramAlias(al.course) : null;
+        const hist = historyByAlumniId.get(Number(al.id)) || [];
+
+        if (targetBatchNum && normalizedTargetProgram) {
+          if (primaryBatch === targetBatchNum && primaryProgram === normalizedTargetProgram) return true;
+          return hist.some((row) => {
+            const rb = row?.batch ? Number(row.batch) : null;
+            const rp = row?.program ? normalizeProgramAlias(row.program) : null;
+            return rb === targetBatchNum && (rp === normalizedTargetProgram || (!rp && primaryProgram === normalizedTargetProgram));
+          });
+        }
+        if (targetBatchNum) {
+          if (primaryBatch === targetBatchNum) return true;
+          return hist.some((row) => row?.batch && Number(row.batch) === targetBatchNum);
+        }
+        if (normalizedTargetProgram) {
+          if (primaryProgram === normalizedTargetProgram) return true;
+          return hist.some((row) => row?.program && normalizeProgramAlias(row.program) === normalizedTargetProgram);
+        }
+        return true;
       });
     } else {
       // Get all users with notifications enabled
@@ -377,9 +430,39 @@ async function notifyAdminsOfPendingPost({
   message,
   link = '/pending-approval',
   senderName = null,
-  senderProfileImage = null
+  senderProfileImage = null,
+  targetPrograms = null,
+  level = null,
+  course = null
 }) {
   try {
+    const {
+      resolveStaffScope,
+      doesLevelAndProgramMatchScope,
+      doesJobMatchScope
+    } = require('../utils/staffScope');
+
+    const hasTargetContext =
+      Boolean(level) || Boolean(course) || (Array.isArray(targetPrograms) && targetPrograms.length > 0);
+
+    const doesStaffScopeMatch = (scope) => {
+      if (!scope || scope.isSystemWide || !hasTargetContext) return true;
+      if (Array.isArray(targetPrograms) && targetPrograms.length > 0) {
+        if (doesJobMatchScope({ target_programs: targetPrograms }, scope)) return true;
+      }
+      if (level || course) {
+        if (doesLevelAndProgramMatchScope(level, course, scope)) return true;
+      }
+      return false;
+    };
+
+    const teachers = await prisma.teacher.findMany({
+      select: { id: true, email: true, username: true, department: true, password: true }
+    });
+    const teacherDeptByEmail = new Map(
+      teachers.map((t) => [String(t.email || '').trim().toLowerCase(), t.department])
+    );
+
     const staffUsers = await prisma.user.findMany({
       where: {
         role: { in: ['ADMIN', 'STAFF'] },
@@ -396,16 +479,19 @@ async function notifyAdminsOfPendingPost({
     const recipientMap = new Map();
     for (const staff of staffUsers) {
       if (staff.notification_enabled === false) continue;
+      const em = String(staff.email || '').trim().toLowerCase();
+      if (teacherDeptByEmail.has(em)) {
+        const tScope = resolveStaffScope(teacherDeptByEmail.get(em));
+        if (!doesStaffScopeMatch(tScope)) continue;
+      }
       recipientMap.set(staff.id, staff.id);
     }
 
-    // Also include all teachers from the teacher table (matching registration notifications)
-    const teachers = await prisma.teacher.findMany({
-      select: { id: true, email: true, username: true, password: true }
-    });
-
+    // Also include matching teachers from the teacher table
     for (const teacher of teachers) {
       if (!teacher.email) continue;
+      const tScope = resolveStaffScope(teacher.department);
+      if (!doesStaffScopeMatch(tScope)) continue;
       let teacherUser = await prisma.user.findUnique({
         where: { email: teacher.email },
         select: {
@@ -460,10 +546,194 @@ async function notifyAdminsOfPendingPost({
   }
 }
 
+/**
+ * Notify active graduates whose degree/program matches an approved job's target_programs.
+ * Skips the job poster and avoids sending duplicate notifications for the same job.
+ * @param {Object} job - Normalized job row with id, job_title, company, target_programs, posted_by_user_id, posted_by_alumni_id, alumni
+ * @returns {Promise<number>} Count of notifications created
+ */
+async function notifyMatchingGraduatesForJob(job) {
+  try {
+    if (!job || !job.id) return 0;
+
+    let rawPrograms = job.target_programs;
+    if (typeof rawPrograms === 'string') {
+      try {
+        rawPrograms = JSON.parse(rawPrograms);
+      } catch {
+        rawPrograms = rawPrograms.split(',').map((s) => s.trim()).filter(Boolean);
+      }
+    }
+    const targetPrograms = Array.isArray(rawPrograms)
+      ? rawPrograms.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+
+    if (targetPrograms.length === 0) return 0;
+
+    const isAllPrograms = targetPrograms.some((p) => p.toLowerCase() === 'all programs');
+    const includesSeniorHigh = targetPrograms.some((p) => p.toLowerCase() === 'senior high school');
+    const targetProgramsLower = targetPrograms.map((p) => p.toLowerCase());
+
+    const excludedUserIds = [
+      Number(job.posted_by_user_id || 0),
+      Number(job.alumni?.user_id || 0)
+    ].filter((id) => Number.isFinite(id) && id > 0);
+
+    const posterAlumniId = Number(job.posted_by_alumni_id || 0);
+
+    // Also find alumni who hold any of the target programs in alumni_education_history
+    const matchedEduProgramsByAlumniId = new Map();
+    if (!isAllPrograms) {
+      try {
+        await prisma.$executeRawUnsafe(
+          `ALTER TABLE alumni_education_history ADD COLUMN IF NOT EXISTS program VARCHAR(255)`
+        );
+        const eduRows = await prisma.$queryRawUnsafe(
+          `
+            SELECT alumni_id, program, level
+            FROM alumni_education_history
+            WHERE (program IS NOT NULL AND LOWER(TRIM(program)) = ANY($1::text[]))
+               OR ($2::boolean = true AND level = 'SENIOR_HIGH')
+          `,
+          targetProgramsLower,
+          includesSeniorHigh
+        );
+        for (const row of eduRows || []) {
+          const aid = Number(row.alumni_id);
+          if (!Number.isFinite(aid) || aid <= 0) continue;
+          const label = String(row.program || (row.level === 'SENIOR_HIGH' ? 'Senior High School' : '')).trim();
+          if (!label) continue;
+          const existing = matchedEduProgramsByAlumniId.get(aid) || [];
+          if (!existing.some((p) => p.toLowerCase() === label.toLowerCase())) {
+            existing.push(label);
+          }
+          matchedEduProgramsByAlumniId.set(aid, existing);
+        }
+      } catch (eduErr) {
+        console.warn('Could not query alumni_education_history for job notifications:', eduErr?.message || eduErr);
+      }
+    }
+
+    const matchedEduAlumniIds = Array.from(matchedEduProgramsByAlumniId.keys());
+
+    const alumniFilter = {
+      ...(Number.isFinite(posterAlumniId) && posterAlumniId > 0
+        ? { id: { not: posterAlumniId } }
+        : {}),
+      OR: [{ status: null }, { status: { not: 'DECEASED' } }],
+      ...(!isAllPrograms
+        ? {
+            AND: [
+              {
+                OR: [
+                  ...targetPrograms.map((prog) => ({
+                    course: { equals: prog, mode: 'insensitive' }
+                  })),
+                  ...(includesSeniorHigh ? [{ level: 'SENIOR_HIGH' }] : []),
+                  ...(matchedEduAlumniIds.length > 0 ? [{ id: { in: matchedEduAlumniIds } }] : [])
+                ]
+              }
+            ]
+          }
+        : {})
+    };
+
+    const matchingUsers = await prisma.user.findMany({
+      where: {
+        is_active: true,
+        is_blocked: false,
+        notification_enabled: true,
+        notify_jobs: true,
+        ...(excludedUserIds.length > 0 ? { id: { notIn: excludedUserIds } } : {}),
+        alumni: {
+          is: alumniFilter
+        }
+      },
+      select: {
+        id: true,
+        alumni: {
+          select: {
+            id: true,
+            course: true,
+            level: true
+          }
+        }
+      }
+    });
+
+    if (matchingUsers.length === 0) return 0;
+
+    const jobLink = `/employment?jobId=${job.id}`;
+
+    // Avoid sending duplicate notifications if this job was already notified to a user
+    const existingNotifications = await prisma.notification.findMany({
+      where: {
+        user_id: { in: matchingUsers.map((u) => u.id) },
+        link: jobLink
+      },
+      select: { user_id: true }
+    });
+    const alreadyNotified = new Set(existingNotifications.map((n) => n.user_id));
+
+    const recipients = matchingUsers.filter((u) => !alreadyNotified.has(u.id));
+    if (recipients.length === 0) return 0;
+
+    const notificationsData = recipients.map((recipient) => {
+      const eduMatches = recipient.alumni?.id
+        ? (matchedEduProgramsByAlumniId.get(Number(recipient.alumni.id)) || [])
+        : [];
+      const alumCourse = String(recipient.alumni?.course || '').trim();
+      const courseMatchesTarget = alumCourse && targetProgramsLower.includes(alumCourse.toLowerCase());
+      const matchedList = [...eduMatches];
+      if (courseMatchesTarget && !matchedList.some((p) => p.toLowerCase() === alumCourse.toLowerCase())) {
+        matchedList.push(alumCourse);
+      }
+      if (matchedList.length === 0 && includesSeniorHigh && recipient.alumni?.level === 'SENIOR_HIGH') {
+        matchedList.push('Senior High School');
+      }
+      const matchedLabel = matchedList.length > 0 ? matchedList.join(', ') : (alumCourse || targetPrograms.join(', '));
+      const title = isAllPrograms
+        ? 'New Career Opportunity Posted'
+        : `New Job Match for ${matchedLabel}`;
+      const message = isAllPrograms
+        ? `${job.company} is hiring for "${job.job_title}" (Open to All Programs).`
+        : `${job.company} is hiring for "${job.job_title}" — matched to your program (${matchedLabel}).`;
+
+      return {
+        user_id: recipient.id,
+        type: 'JOB_APPLICATION',
+        title,
+        message,
+        link: jobLink,
+        sender_name: job.company || 'Career Opportunities',
+        is_read: false
+      };
+    });
+
+    const result = await prisma.notification.createMany({
+      data: notificationsData
+    });
+
+    broadcastUpdate('notification.created', {
+      type: 'JOB_APPLICATION',
+      title: isAllPrograms ? 'New Career Opportunity Posted' : 'New Job Match for Your Program',
+      link: jobLink,
+      jobId: job.id,
+      count: result.count
+    });
+
+    return result.count;
+  } catch (error) {
+    console.error('Error notifying matching graduates for job:', error);
+    return 0;
+  }
+}
+
 module.exports = {
   createNotifications,
   createUserNotification,
   notifyAdminsOfPendingPost,
+  notifyMatchingGraduatesForJob,
   getUserNotifications,
   markAsRead,
   markAllAsRead,

@@ -3,6 +3,11 @@ import { API_BASE_URL } from '../config/apiBaseUrl';
 
 const API_URL = `${API_BASE_URL}/stats`;
 
+const getAuthHeaders = () => {
+  const token = localStorage.getItem('token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
+
 const statsService = {
   async getHomeStats() {
     const response = await axios.get(`${API_URL}/home`);
@@ -15,7 +20,17 @@ const statsService = {
   },
 
   async getAdminStats() {
-    const response = await axios.get(`${API_URL}/admin`);
+    const response = await axios.get(`${API_URL}/admin`, {
+      headers: getAuthHeaders()
+    });
+    return response.data;
+  },
+
+  async getAdminReport(params = {}) {
+    const response = await axios.get(`${API_URL}/admin/report`, {
+      params,
+      headers: getAuthHeaders()
+    });
     return response.data;
   }
 };

@@ -13,6 +13,12 @@ const {
   getEducationHistoryByAlumniIds,
   replaceEducationHistory,
 } = require("../utils/educationHistory");
+const {
+  getRequestStaffScope,
+  doesAlumniRecordMatchScope,
+  doesLevelAndProgramMatchScope,
+  getScopedAlumniIdSet
+} = require("../utils/staffScope");
 const prisma = require('../config/prisma');
 const router = express.Router();
 
@@ -313,6 +319,19 @@ router.get("/", softAuth, async (req, res) => {
     const search = req.query.search ? String(req.query.search).trim() : '';
     const isAll = req.query.all === 'true';
 
+    // Strict department/program restriction for scoped Program Heads, Deans & Principals
+    if (isStaff) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const scopedAlumniIds = await getScopedAlumniIdSet(prisma, staffScope);
+        const scopedIdList = scopedAlumniIds ? Array.from(scopedAlumniIds) : [];
+        where.AND = where.AND || [];
+        where.AND.push({
+          id: { in: scopedIdList.length > 0 ? scopedIdList : [-1] }
+        });
+      }
+    }
+
     // Apply batch scope restriction ONLY if regular alumni, not requesting all, and no active search term
     if (!isStaff && !search && !isAll) {
       let sharingAlumniIds = [];
@@ -337,40 +356,90 @@ router.get("/", softAuth, async (req, res) => {
       });
     }
 
-    // Apply specific filters
-    const level = req.query.level;
-    const batch = req.query.batch;
-    const course = req.query.course;
+    // Apply specific filters (checking both alumni columns and alumni_education_history)
+    const level = req.query.level ? String(req.query.level).trim() : '';
+    const batch = req.query.batch ? parseInt(req.query.batch, 10) : null;
+    const course = req.query.course ? String(req.query.course).trim() : '';
 
-    if (level) {
-      where.level = level;
-    }
-    if (batch) {
-      where.batch = parseInt(batch, 10);
-    }
-    if (course) {
-      where.course = course;
+    if (level || (batch !== null && !Number.isNaN(batch)) || course) {
+      let matchingHistoryAlumniIds = [];
+      try {
+        const conds = [];
+        const params = [];
+        if (level) {
+          params.push(level.toUpperCase());
+          conds.push(`UPPER(level) = $${params.length}`);
+        }
+        if (batch !== null && !Number.isNaN(batch)) {
+          params.push(batch);
+          conds.push(`batch = $${params.length}`);
+        }
+        if (course) {
+          params.push(course.toLowerCase());
+          conds.push(`LOWER(TRIM(program)) = $${params.length}`);
+        }
+        if (conds.length > 0) {
+          const histRows = await prisma.$queryRawUnsafe(
+            `SELECT DISTINCT alumni_id FROM alumni_education_history WHERE ${conds.join(' AND ')}`,
+            ...params
+          );
+          matchingHistoryAlumniIds = (histRows || []).map((r) => Number(r.alumni_id)).filter(Boolean);
+        }
+      } catch (err) {
+        console.warn('Could not filter alumni_education_history:', err.message);
+      }
+
+      const directFilter = {};
+      if (level) directFilter.level = level;
+      if (batch !== null && !Number.isNaN(batch)) directFilter.batch = batch;
+      if (course) directFilter.course = { equals: course, mode: 'insensitive' };
+
+      where.AND = where.AND || [];
+      where.AND.push({
+        OR: [
+          directFilter,
+          ...(matchingHistoryAlumniIds.length > 0 ? [{ id: { in: matchingHistoryAlumniIds } }] : [])
+        ]
+      });
     }
 
     // Apply search query conditions
     if (search) {
       const term = search.toLowerCase();
-      where.AND = [
-        {
-          OR: [
-            { first_name: { contains: term, mode: 'insensitive' } },
-            { last_name: { contains: term, mode: 'insensitive' } },
-            { course: { contains: term, mode: 'insensitive' } },
-            { email: { contains: term, mode: 'insensitive' } },
-            { company: { contains: term, mode: 'insensitive' } },
-            { location: { contains: term, mode: 'insensitive' } },
-            ...(!isNaN(parseInt(term, 10)) ? [
-              { graduation_year: parseInt(term, 10) },
-              { batch: parseInt(term, 10) }
-            ] : [])
-          ]
-        }
-      ];
+      let searchHistoryIds = [];
+      try {
+        const parsedYear = parseInt(term, 10);
+        const searchRows = await prisma.$queryRawUnsafe(
+          `
+            SELECT DISTINCT alumni_id
+            FROM alumni_education_history
+            WHERE LOWER(COALESCE(program, '')) LIKE $1
+               OR LOWER(COALESCE(level, '')) LIKE $1
+               ${!Number.isNaN(parsedYear) ? `OR batch = ${parsedYear} OR graduation_year = ${parsedYear}` : ''}
+          `,
+          `%${term}%`
+        );
+        searchHistoryIds = (searchRows || []).map((r) => Number(r.alumni_id)).filter(Boolean);
+      } catch (err) {
+        console.warn('Could not search alumni_education_history:', err.message);
+      }
+
+      where.AND = where.AND || [];
+      where.AND.push({
+        OR: [
+          { first_name: { contains: term, mode: 'insensitive' } },
+          { last_name: { contains: term, mode: 'insensitive' } },
+          { course: { contains: term, mode: 'insensitive' } },
+          { email: { contains: term, mode: 'insensitive' } },
+          { company: { contains: term, mode: 'insensitive' } },
+          { location: { contains: term, mode: 'insensitive' } },
+          ...(!isNaN(parseInt(term, 10)) ? [
+            { graduation_year: parseInt(term, 10) },
+            { batch: parseInt(term, 10) }
+          ] : []),
+          ...(searchHistoryIds.length > 0 ? [{ id: { in: searchHistoryIds } }] : [])
+        ]
+      });
     }
 
     // 2. Count total matches
@@ -422,28 +491,26 @@ router.get("/", softAuth, async (req, res) => {
     const payload = alumni.map((entry) => {
       const canViewPrivate = canViewPrivateAlumniFields(req.user, entry);
       const visibleEntry = sanitizeAlumniForViewer(entry, req.user);
-      const history = getEducationHistoryWithFallback(
-        visibleEntry,
-        canViewPrivate || isPublicFlag(visibleEntry, "is_education_history_public")
-          ? historyByAlumniId.get(entry.id) || []
-          : [],
-      );
-      const rawHistory = historyByAlumniId.get(entry.id) || [];
+      const enrichedRawHistory = getEducationHistoryWithFallback(entry, historyByAlumniId.get(entry.id) || []);
+      const history = canViewPrivate || isPublicFlag(visibleEntry, "is_education_history_public")
+        ? enrichedRawHistory
+        : [];
       const directoryBatches = Array.from(
         new Set(
-          [entry.batch, ...rawHistory.map((h) => h.batch)]
+          [entry.batch, ...enrichedRawHistory.map((h) => h.batch)]
             .filter((b) => b !== null && b !== undefined && b !== '')
             .map((b) => Number(b))
             .filter((b) => Number.isFinite(b))
         )
       );
-      const directoryEducationHistory = rawHistory.length > 0
-        ? rawHistory.map((h) => ({
+      const directoryEducationHistory = enrichedRawHistory.length > 0
+        ? enrichedRawHistory.map((h) => ({
             level: h.level || null,
+            program: h.program || null,
             batch: h.batch ?? null,
           }))
         : (entry.level || entry.batch
-            ? [{ level: entry.level || null, batch: entry.batch ?? null }]
+            ? [{ level: entry.level || null, program: entry.course || null, batch: entry.batch ?? null }]
             : []);
       return {
         ...visibleEntry,
@@ -504,9 +571,9 @@ const runProfileUpload = (req, res, next) => {
 };
 
 // Create new alumni
-router.post("/", runProfileUpload, async (req, res) => {
+router.post("/", softAuth, runProfileUpload, async (req, res) => {
   try {
-    const {
+    let {
       email,
       firstName,
       middleName,
@@ -526,6 +593,33 @@ router.post("/", runProfileUpload, async (req, res) => {
     const parsedEducationHistory = parseEducationHistory(
       req.body.educationHistory ?? req.body.education_history,
     );
+
+    if (isStaffViewer(req.user)) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        if (Array.isArray(staffScope.allowedPrograms) && staffScope.allowedPrograms.length === 1) {
+          course = staffScope.allowedPrograms[0];
+          if (Array.isArray(staffScope.allowedLevels) && staffScope.allowedLevels.length === 1) {
+            level = staffScope.allowedLevels[0];
+          }
+          parsedEducationHistory.forEach((entry) => {
+            entry.program = staffScope.allowedPrograms[0];
+            if (staffScope.allowedLevels?.length === 1) {
+              entry.level = staffScope.allowedLevels[0];
+            }
+          });
+        } else {
+          const checkLevel = level || parsedEducationHistory[0]?.level || null;
+          const checkCourse = course || parsedEducationHistory[0]?.program || null;
+          if (!doesLevelAndProgramMatchScope(checkLevel, checkCourse, staffScope)) {
+            return res.status(403).json({
+              error: `Access denied. Your role (${staffScope.roleTitle}) can only add alumni in ${staffScope.scopeLabel}.`
+            });
+          }
+        }
+      }
+    }
+
     const primaryEducation =
       parsedEducationHistory.length > 0
         ? parsedEducationHistory[parsedEducationHistory.length - 1]
@@ -865,6 +959,22 @@ router.put("/:id", authMiddleware, runProfileUpload, async (req, res) => {
 
     if (!existingAlumni) {
       return res.status(404).json({ error: "Alumni not found" });
+    }
+
+    if (isStaffViewer(req.user)) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const existingHistMap = await getEducationHistoryByAlumniIds(prisma, [existingAlumni.id]);
+        const existingHist = getEducationHistoryWithFallback(
+          existingAlumni,
+          existingHistMap.get(existingAlumni.id) || []
+        );
+        if (!doesAlumniRecordMatchScope(existingAlumni, existingHist, staffScope)) {
+          return res.status(403).json({
+            error: `Access denied. Your role (${staffScope.roleTitle}) can only manage graduates in ${staffScope.scopeLabel}.`
+          });
+        }
+      }
     }
 
     // Build update data from request body
@@ -1212,6 +1322,22 @@ router.delete("/:id", authMiddleware, async (req, res) => {
 
     if (!existingAlumni) {
       return res.status(404).json({ error: "Alumni not found" });
+    }
+
+    if (isStaffViewer(req.user)) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const existingHistMap = await getEducationHistoryByAlumniIds(prisma, [existingAlumni.id]);
+        const existingHist = getEducationHistoryWithFallback(
+          existingAlumni,
+          existingHistMap.get(existingAlumni.id) || []
+        );
+        if (!doesAlumniRecordMatchScope(existingAlumni, existingHist, staffScope)) {
+          return res.status(403).json({
+            error: `Access denied. Your role (${staffScope.roleTitle}) can only manage graduates in ${staffScope.scopeLabel}.`
+          });
+        }
+      }
     }
 
     const userId = existingAlumni.user_id;

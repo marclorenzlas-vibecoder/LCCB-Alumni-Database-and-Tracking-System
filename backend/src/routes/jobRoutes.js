@@ -4,6 +4,11 @@ const { buildChangeSet, recordActivity } = require('../services/activityLogServi
 const { broadcastUpdate } = require('../services/realtimeService');
 const notificationService = require('../services/notificationService');
 const { syncTableSequence } = require('../services/dbSequenceService');
+const {
+  getRequestStaffScope,
+  doesJobMatchScope,
+  getScopedAlumniIdSet
+} = require('../utils/staffScope');
 
 const prisma = require('../config/prisma');
 const multer = require('multer');
@@ -226,8 +231,14 @@ router.get('/pending', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'Access denied. Admin or Teacher privileges required.' });
     }
     await ensureTargetProgramsColumn();
-    const rows = await prisma.$queryRawUnsafe(`${selectJobSql} WHERE jp.approval_status = 'PENDING' ORDER BY jp.created_at DESC, jp.id DESC`);
-    res.json(rows.map(normalizeJobRow));
+    const rows = await prisma.$queryRawUnsafe(`${selectJobSql} WHERE jp.approval_status = 'PENDING' ORDER BY jp.created_at DESC NULLS LAST, jp.id DESC`);
+    const normalized = rows.map(normalizeJobRow);
+    const staffScope = await getRequestStaffScope(req, prisma);
+    if (staffScope && !staffScope.isSystemWide) {
+      const scopedAlumniIds = await getScopedAlumniIdSet(prisma, staffScope);
+      return res.json(normalized.filter((job) => doesJobMatchScope(job, staffScope, scopedAlumniIds)));
+    }
+    res.json(normalized);
   } catch (error) {
     console.error('Error fetching pending job postings:', error);
     res.status(500).json({ error: 'Failed to fetch pending job postings' });
@@ -326,7 +337,27 @@ router.post('/', authenticateToken, async (req, res) => {
     } = req.body;
 
     const normalizedApplicationUrl = normalizeApplicationUrl(application_url, { required: true });
-    const parsedTargetPrograms = parseTargetPrograms(target_programs);
+    let parsedTargetPrograms = parseTargetPrograms(target_programs);
+    let effectiveDepartment = department || null;
+
+    if (isStaffRequest(req)) {
+      const staffScope = await getRequestStaffScope(req, prisma);
+      if (staffScope && !staffScope.isSystemWide) {
+        const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+        if (allowedPrograms.length === 1) {
+          parsedTargetPrograms = [allowedPrograms[0]];
+          effectiveDepartment = allowedPrograms[0];
+        } else if (allowedPrograms.length > 1) {
+          const allowedLower = new Set(allowedPrograms.map((p) => String(p).toLowerCase()));
+          const invalid = parsedTargetPrograms.filter((p) => !allowedLower.has(String(p).toLowerCase()));
+          if (invalid.length > 0) {
+            return res.status(403).json({
+              error: `Your role (${staffScope.roleTitle}) can only target programs within ${staffScope.scopeLabel}.`
+            });
+          }
+        }
+      }
+    }
 
     if (!job_title || !company || !String(location || '').trim() || !application_deadline || parsedTargetPrograms.length === 0) {
       return res.status(400).json({
@@ -379,7 +410,7 @@ router.post('/', authenticateToken, async (req, res) => {
           ${job_title},
           ${company},
           ${location || null},
-          ${department || null},
+          ${effectiveDepartment},
           ${job_type || null},
           ${salary_range || null},
           ${requirements || null},
@@ -426,8 +457,11 @@ router.post('/', authenticateToken, async (req, res) => {
         title: 'New Pending Employment Post',
         message: `${posterName} posted "${job.job_title}" at ${job.company} for approval.`,
         link: '/pending-approval?tab=employment',
-        senderName: posterName
+        senderName: posterName,
+        targetPrograms: job.target_programs
       });
+    } else if (approvalStatus === 'APPROVED') {
+      await notificationService.notifyMatchingGraduatesForJob(job);
     }
 
     res.status(201).json(job);
@@ -508,7 +542,24 @@ router.put('/:id', authenticateToken, async (req, res) => {
     }
 
     if (req.body.target_programs !== undefined) {
-      const parsedTargetPrograms = parseTargetPrograms(req.body.target_programs);
+      let parsedTargetPrograms = parseTargetPrograms(req.body.target_programs);
+      if (isStaffRequest(req)) {
+        const staffScope = await getRequestStaffScope(req, prisma);
+        if (staffScope && !staffScope.isSystemWide) {
+          const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+          if (allowedPrograms.length === 1) {
+            parsedTargetPrograms = [allowedPrograms[0]];
+          } else if (allowedPrograms.length > 1) {
+            const allowedLower = new Set(allowedPrograms.map((p) => String(p).toLowerCase()));
+            const invalid = parsedTargetPrograms.filter((p) => !allowedLower.has(String(p).toLowerCase()));
+            if (invalid.length > 0) {
+              return res.status(403).json({
+                error: `Your role (${staffScope.roleTitle}) can only target programs within ${staffScope.scopeLabel}.`
+              });
+            }
+          }
+        }
+      }
       await prisma.$executeRawUnsafe(
         'UPDATE "job_posting" SET "target_programs" = $1::jsonb, "updated_at" = NOW() WHERE id = $2',
         JSON.stringify(parsedTargetPrograms),
@@ -600,6 +651,16 @@ router.patch('/:id/approval', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Job posting not found' });
     }
 
+    const staffScope = await getRequestStaffScope(req, prisma);
+    if (staffScope && !staffScope.isSystemWide) {
+      const scopedAlumniIds = await getScopedAlumniIdSet(prisma, staffScope);
+      if (!doesJobMatchScope(existing, staffScope, scopedAlumniIds)) {
+        return res.status(403).json({
+          error: `Access denied. Your role (${staffScope.roleTitle}) can only review job postings for ${staffScope.scopeLabel}.`
+        });
+      }
+    }
+
     if (status === 'REJECTED') {
       await prisma.job_posting.delete({
         where: { id: jobId }
@@ -623,6 +684,8 @@ router.patch('/:id/approval', authenticateToken, async (req, res) => {
       return res.json({ success: true, id: jobId, approval_status: status, deleted: true });
     }
 
+    const wasAlreadyApproved = String(existing.approval_status || '').toUpperCase() === 'APPROVED';
+
     await prisma.$executeRawUnsafe(
       'UPDATE "job_posting" SET "approval_status" = $1::"approval_status", "updated_at" = NOW() WHERE id = $2',
       status,
@@ -633,6 +696,13 @@ router.patch('/:id/approval', authenticateToken, async (req, res) => {
       jobId,
       approvalStatus: status
     });
+
+    if (status === 'APPROVED' && !wasAlreadyApproved) {
+      await notificationService.notifyMatchingGraduatesForJob({
+        ...existing,
+        approval_status: 'APPROVED'
+      });
+    }
 
     await recordActivity({
       req,

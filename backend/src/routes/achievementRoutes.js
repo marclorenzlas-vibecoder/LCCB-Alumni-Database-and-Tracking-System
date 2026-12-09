@@ -6,6 +6,11 @@ const { authenticateToken } = require("../middleware/auth");
 const { buildChangeSet, recordActivity } = require("../services/activityLogService");
 const notificationService = require("../services/notificationService");
 const prisma = require('../config/prisma');
+const {
+  getRequestStaffScope,
+  normalizeProgramAlias,
+  getScopedAlumniIdSet
+} = require("../utils/staffScope");
 const router = express.Router();
 const { uploadToSupabase } = require('../services/storageService');
 
@@ -318,34 +323,55 @@ router.get("/pending", authenticateToken, async (req, res) => {
          OR ach.pending_edit_payload IS NOT NULL
       ORDER BY ach.id DESC
     `);
-    res.json(
-      rows.map((row) => {
-        const mapped = mapAchievementRow(row);
-        const editPayload =
-          row.pending_edit_payload && typeof row.pending_edit_payload === 'object'
-            ? row.pending_edit_payload
-            : null;
-        if (editPayload) {
-          const proposed = {
-            ...mapped,
-            title: editPayload.title !== undefined ? editPayload.title : mapped.title,
-            category: editPayload.category !== undefined ? editPayload.category : mapped.category,
-            description: editPayload.description !== undefined ? editPayload.description : mapped.description,
-            date: editPayload.date !== undefined ? editPayload.date : mapped.date,
-            image: editPayload.image !== undefined ? editPayload.image : mapped.image,
-            honoree_name: editPayload.honoree_name !== undefined ? editPayload.honoree_name : mapped.honoree_name,
-            tagged_alumni: editPayload.tagged_alumni !== undefined ? parseTaggedAlumni(editPayload.tagged_alumni) : mapped.tagged_alumni,
-            pending_action: 'EDIT',
-            has_pending_edit: true,
-          };
-          return {
-            ...proposed,
-            edit_changes: buildAchievementEditChanges(mapped, proposed),
-          };
-        }
-        return mapped;
-      })
-    );
+
+    const staffScope = await getRequestStaffScope(req, prisma);
+    const isScoped = Boolean(staffScope && !staffScope.isSystemWide);
+    const scopedAlumniIds = isScoped ? await getScopedAlumniIdSet(prisma, staffScope) : null;
+    const allowedProgsLower = isScoped
+      ? new Set((staffScope.allowedPrograms || []).map((p) => normalizeProgramAlias(p).toLowerCase()))
+      : null;
+
+    const mappedRows = rows.map((row) => {
+      const mapped = mapAchievementRow(row);
+      const editPayload =
+        row.pending_edit_payload && typeof row.pending_edit_payload === 'object'
+          ? row.pending_edit_payload
+          : null;
+      if (editPayload) {
+        const proposed = {
+          ...mapped,
+          title: editPayload.title !== undefined ? editPayload.title : mapped.title,
+          category: editPayload.category !== undefined ? editPayload.category : mapped.category,
+          description: editPayload.description !== undefined ? editPayload.description : mapped.description,
+          date: editPayload.date !== undefined ? editPayload.date : mapped.date,
+          image: editPayload.image !== undefined ? editPayload.image : mapped.image,
+          honoree_name: editPayload.honoree_name !== undefined ? editPayload.honoree_name : mapped.honoree_name,
+          tagged_alumni: editPayload.tagged_alumni !== undefined ? parseTaggedAlumni(editPayload.tagged_alumni) : mapped.tagged_alumni,
+          pending_action: 'EDIT',
+          has_pending_edit: true,
+        };
+        return {
+          ...proposed,
+          edit_changes: buildAchievementEditChanges(mapped, proposed),
+        };
+      }
+      return mapped;
+    });
+
+    const filteredRows = isScoped
+      ? mappedRows.filter((item) => {
+          if (item.alumni_id && scopedAlumniIds?.has(Number(item.alumni_id))) return true;
+          if (item.program_label && allowedProgsLower?.has(normalizeProgramAlias(item.program_label).toLowerCase())) {
+            return true;
+          }
+          if (Array.isArray(item.tagged_alumni)) {
+            return item.tagged_alumni.some((t) => scopedAlumniIds?.has(Number(t?.id || t?.alumni_id || 0)));
+          }
+          return false;
+        })
+      : mappedRows;
+
+    res.json(filteredRows);
   } catch (error) {
     console.error("Error fetching pending achievements:", error);
     res.status(500).json({ error: "Failed to fetch pending achievements" });
@@ -512,10 +538,26 @@ router.post(
         typeof req.body.batch_label === 'string' && req.body.batch_label.trim()
           ? req.body.batch_label.trim()
           : null;
-      const programLabel =
+      let programLabel =
         typeof req.body.program_label === 'string' && req.body.program_label.trim()
           ? req.body.program_label.trim()
           : null;
+      if (isStaffRequest(req)) {
+        const staffScope = await getRequestStaffScope(req, prisma);
+        if (staffScope && !staffScope.isSystemWide) {
+          const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+          if (allowedPrograms.length === 1) {
+            programLabel = allowedPrograms[0];
+          } else if (allowedPrograms.length > 1) {
+            const allowedNormalized = new Set(allowedPrograms.map((p) => normalizeProgramAlias(p)));
+            if (!programLabel || !allowedNormalized.has(normalizeProgramAlias(programLabel))) {
+              return res.status(403).json({
+                error: `You can only create achievements for your assigned program(s): ${allowedPrograms.join(', ')}`
+              });
+            }
+          }
+        }
+      }
       const honoreeName =
         typeof req.body.honoree_name === 'string' && req.body.honoree_name.trim()
           ? req.body.honoree_name.trim()
@@ -712,6 +754,28 @@ router.put(
         return res.status(403).json({ error: "You can only update your own achievements" });
       }
 
+      let forcedProgramLabel = null;
+      if (isStaffRequest(req)) {
+        const staffScope = await getRequestStaffScope(req, prisma);
+        if (staffScope && !staffScope.isSystemWide) {
+          const allowedPrograms = Array.isArray(staffScope.allowedPrograms) ? staffScope.allowedPrograms : [];
+          if (allowedPrograms.length === 1) {
+            forcedProgramLabel = allowedPrograms[0];
+          } else if (allowedPrograms.length > 1 && req.body.program_label !== undefined) {
+            const nextProgramCandidate =
+              typeof req.body.program_label === 'string' && req.body.program_label.trim()
+                ? req.body.program_label.trim()
+                : null;
+            const allowedNormalized = new Set(allowedPrograms.map((p) => normalizeProgramAlias(p)));
+            if (!nextProgramCandidate || !allowedNormalized.has(normalizeProgramAlias(nextProgramCandidate))) {
+              return res.status(403).json({
+                error: `You can only update achievements within your assigned program(s): ${allowedPrograms.join(', ')}`
+              });
+            }
+          }
+        }
+      }
+
       const updateData = {};
       if (title) updateData.title = title.trim();
       if (category !== undefined)
@@ -846,11 +910,12 @@ router.put(
         );
         achievement.batch_label = nextBatchLabel;
       }
-      if (req.body.program_label !== undefined) {
-        const nextProgramLabel =
-          typeof req.body.program_label === 'string' && req.body.program_label.trim()
-            ? req.body.program_label.trim()
-            : null;
+      if (forcedProgramLabel !== null || req.body.program_label !== undefined) {
+        const nextProgramLabel = forcedProgramLabel !== null
+          ? forcedProgramLabel
+          : (typeof req.body.program_label === 'string' && req.body.program_label.trim()
+              ? req.body.program_label.trim()
+              : null);
         await prisma.$executeRawUnsafe(
           'UPDATE "achievement" SET "program_label" = $1 WHERE id = $2',
           nextProgramLabel,
@@ -967,6 +1032,16 @@ router.patch("/:id/approval", authenticateToken, async (req, res) => {
     });
     if (!existing) {
       return res.status(404).json({ error: "Achievement not found" });
+    }
+
+    const staffScope = await getRequestStaffScope(req, prisma);
+    if (staffScope && !staffScope.isSystemWide) {
+      const scopedAlumniIds = await getScopedAlumniIdSet(prisma, staffScope);
+      if (!existing.alumni_id || !scopedAlumniIds?.has(Number(existing.alumni_id))) {
+        return res.status(403).json({
+          error: `Access denied. Your role (${staffScope.roleTitle}) can only review achievements for ${staffScope.scopeLabel}.`
+        });
+      }
     }
 
     await ensureAchievementProfileOnlyColumn();

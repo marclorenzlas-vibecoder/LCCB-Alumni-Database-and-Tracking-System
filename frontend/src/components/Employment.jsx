@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import careerService from '../services/careerService';
 import { authService } from '../services/authService';
+import { realtimeClient } from '../services/realtimeClient';
 import ConfirmModal from './ConfirmModal';
 import FilterMenu from './FilterMenu';
 import MobileFilterButton from './MobileFilterButton';
@@ -244,21 +245,92 @@ const Employment = () => {
   const [postedJobs, setPostedJobs] = useState([]);
   const currentUser = authService.getCurrentUser();
   const isTeacher = authService.isTeacher();
+  const staffScope = React.useMemo(() => (isTeacher ? authService.getStaffScope() : null), [isTeacher]);
+  const isScopedStaff = Boolean(isTeacher && staffScope && !staffScope.isSystemWide);
+  const lockedSingleProgram =
+    isScopedStaff && Array.isArray(staffScope?.allowedPrograms) && staffScope.allowedPrograms.length === 1
+      ? staffScope.allowedPrograms[0]
+      : '';
   const isLoggedIn = authService.isLoggedIn();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [alumniList, setAlumniList] = useState([]);
+
+  const myAlumniRecord = React.useMemo(() => {
+    if (!currentUser) return null;
+    const alumniArr = Array.isArray(alumniList) ? alumniList : (Array.isArray(alumniList?.alumni) ? alumniList.alumni : []);
+    return (
+      alumniArr.find(
+        (a) =>
+          (currentUser.alumniId && Number(a.id) === Number(currentUser.alumniId)) ||
+          (currentUser.alumni_id && Number(a.id) === Number(currentUser.alumni_id)) ||
+          (a.user_id && Number(a.user_id) === Number(currentUser.id)) ||
+          (a.email && currentUser.email && a.email.toLowerCase() === currentUser.email.toLowerCase())
+      ) || null
+    );
+  }, [currentUser, alumniList]);
 
   const currentAlumniId = React.useMemo(() => {
     if (!currentUser) return null;
     if (currentUser.alumniId) return Number(currentUser.alumniId);
     if (currentUser.alumni_id) return Number(currentUser.alumni_id);
-    const alumniArr = Array.isArray(alumniList) ? alumniList : (Array.isArray(alumniList?.alumni) ? alumniList.alumni : []);
-    const matched = alumniArr.find(
-      (a) => (a.user_id && Number(a.user_id) === Number(currentUser.id)) ||
-             (a.email && currentUser.email && a.email.toLowerCase() === currentUser.email.toLowerCase())
-    );
-    return matched ? Number(matched.id) : null;
-  }, [currentUser, alumniList]);
+    return myAlumniRecord ? Number(myAlumniRecord.id) : null;
+  }, [currentUser, myAlumniRecord]);
+
+  const myPrograms = React.useMemo(() => {
+    if (!isLoggedIn || isTeacher) return [];
+    const seen = new Set();
+    const list = [];
+    const addProgram = (raw) => {
+      const val = String(raw || '').trim();
+      if (!val) return;
+      const key = val.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(val);
+      }
+    };
+
+    const eduLists = [
+      myAlumniRecord?.educationHistory,
+      myAlumniRecord?.education_history,
+      currentUser?.alumni?.educationHistory,
+      currentUser?.alumni?.education_history
+    ];
+    for (const history of eduLists) {
+      if (!Array.isArray(history)) continue;
+      for (const entry of history) {
+        if (entry?.program) {
+          addProgram(entry.program);
+        } else if (String(entry?.level || '').toUpperCase() === 'SENIOR_HIGH') {
+          addProgram('Senior High School');
+        }
+      }
+    }
+
+    addProgram(myAlumniRecord?.course || currentUser?.alumni?.course || currentUser?.course);
+
+    if (list.length === 0) {
+      const level = String(myAlumniRecord?.level || currentUser?.alumni?.level || currentUser?.level || '').toUpperCase();
+      if (level === 'SENIOR_HIGH') addProgram('Senior High School');
+    }
+
+    return list;
+  }, [isLoggedIn, isTeacher, myAlumniRecord, currentUser]);
+
+  const getMatchedProgramsForJob = React.useCallback(
+    (job) => {
+      if (myPrograms.length === 0 || !job) return [];
+      const status = getJobDeadlineStatus(job.application_deadline);
+      if (status.isClosed) return [];
+      const progs = Array.isArray(job.target_programs) ? job.target_programs : [];
+      if (progs.length === 0) return [];
+      return myPrograms.filter((mp) =>
+        progs.some((p) => String(p || '').trim().toLowerCase() === mp.toLowerCase())
+      );
+    },
+    [myPrograms]
+  );
 
   const getJobPosterInfo = (job) => {
     if (!job) return { name: 'School Administration / Placement', role: 'Admin', isSchoolAdmin: true };
@@ -406,11 +478,46 @@ const Employment = () => {
   const destructiveActionClass = 'inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-5 py-3 text-sm font-semibold text-red-700 shadow-sm transition-all duration-200 hover:border-red-300 hover:bg-red-100 focus:outline-none focus:ring-4 focus:ring-red-100';
   const pillClass = 'inline-flex items-center justify-center rounded-full border px-4 py-2 text-sm font-semibold transition-all duration-200';
 
-  // Fetch posted jobs and alumni list on mount
+  // Fetch posted jobs and alumni list on mount + subscribe to live job updates
   useEffect(() => {
     fetchPostedJobs();
     fetchAlumniList();
+
+    const eventsToWatch = ['job.created', 'job.updated', 'job.deleted'];
+    const unsubs = eventsToWatch.map((ev) => realtimeClient.subscribe(ev, () => fetchPostedJobs(true)));
+    return () => {
+      unsubs.forEach((unsub) => {
+        try { unsub(); } catch {}
+      });
+    };
   }, []);
+
+  // Open specific job when navigated with ?jobId=<id> (e.g. from notifications or dashboard)
+  useEffect(() => {
+    const jobIdParam = searchParams.get('jobId');
+    if (!jobIdParam) return;
+    const numericId = Number(jobIdParam);
+    if (!Number.isFinite(numericId) || numericId <= 0) return;
+
+    const existing = postedJobs.find((j) => Number(j.id) === numericId);
+    if (existing) {
+      setSelectedJob(existing);
+      setShowJobDetail(true);
+      return;
+    }
+
+    if (!loading) {
+      careerService
+        .getJobById(numericId)
+        .then((fetched) => {
+          if (fetched && fetched.id) {
+            setSelectedJob(fetched);
+            setShowJobDetail(true);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [searchParams, postedJobs, loading]);
 
   // Close filter menus on outside click / Escape
   useEffect(() => {
@@ -453,6 +560,23 @@ const Employment = () => {
       items: (sec.items || []).map((item) => ({ value: item.value, label: item.label })),
     })),
   ];
+  const modalProgramFilterSections = React.useMemo(() => {
+    if (!isScopedStaff || !Array.isArray(staffScope?.allowedPrograms)) {
+      return programFilterSections;
+    }
+    const allowedSet = new Set(staffScope.allowedPrograms.map((p) => String(p).toLowerCase()));
+    return groupSectionDefinitions
+      .map((sec) => ({
+        key: sec.key,
+        title: sec.title,
+        gridClassName: sec.gridClassName || 'grid gap-2 sm:grid-cols-2',
+        items: (sec.items || [])
+          .filter((item) => allowedSet.has(String(item.value).toLowerCase()))
+          .map((item) => ({ value: item.value, label: item.label })),
+      }))
+      .filter((sec) => sec.items.length > 0);
+  }, [isScopedStaff, staffScope, programFilterSections]);
+
   const workTypes = ['Full-time', 'Part-time', 'Contract', 'Remote'];
   const statusSections = [
     {
@@ -492,15 +616,15 @@ const Employment = () => {
     }
   };
 
-  const fetchPostedJobs = async () => {
+  const fetchPostedJobs = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const data = await careerService.getAllJobs();
       setPostedJobs(data);
     } catch (err) {
       console.error('Error fetching posted jobs:', err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -769,6 +893,14 @@ const Employment = () => {
     });
   };
 
+  const clearJobIdParam = () => {
+    if (searchParams.has('jobId')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('jobId');
+      setSearchParams(next, { replace: true });
+    }
+  };
+
   const handleOpenJobDetail = (job) => {
     setSelectedJob(job);
     setShowJobDetail(true);
@@ -784,6 +916,15 @@ const Employment = () => {
     setChatContactId(posterUserId ? String(posterUserId) : null);
     setChatContact(posterUserId ? { ...poster, ...matchedPoster, userId: posterUserId } : null);
     setIsChatOpen(true);
+  };
+
+  const sortJobsNewestFirst = (a, b) => {
+    const aTime = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const bTime = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    const safeATime = Number.isFinite(aTime) ? aTime : 0;
+    const safeBTime = Number.isFinite(bTime) ? bTime : 0;
+    if (safeBTime !== safeATime) return safeBTime - safeATime;
+    return Number(b?.id || 0) - Number(a?.id || 0);
   };
 
   const filteredJobs = postedJobs
@@ -815,11 +956,7 @@ const Employment = () => {
         progsText.includes(q)
       );
     })
-    .sort((a, b) => {
-      const timeDiff = new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
-      if (timeDiff !== 0) return timeDiff;
-      return Number(b.id || 0) - Number(a.id || 0);
-    });
+    .sort(sortJobsNewestFirst);
 
   return (
     <UserLayout>
@@ -857,6 +994,7 @@ const Employment = () => {
                   setCustomModalDepartment('');
                   setFormData({
                     ...initialJobForm,
+                    target_programs: lockedSingleProgram ? [lockedSingleProgram] : [],
                     alumni_id: isTeacher && !currentAlumniId ? '' : (currentAlumniId ? currentAlumniId.toString() : '')
                   });
                   setError('');
@@ -1116,6 +1254,7 @@ const Employment = () => {
                   filteredJobs.map((job) => {
                     const poster = getJobPosterInfo(job);
                     const deadlineStatus = getJobDeadlineStatus(job.application_deadline);
+                    const matchedPrograms = getMatchedProgramsForJob(job);
                     const jobPrograms = Array.isArray(job.target_programs) && job.target_programs.length > 0
                       ? job.target_programs
                       : (job.department ? [job.department] : []);
@@ -1135,6 +1274,11 @@ const Employment = () => {
                               <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${deadlineStatus.badgeClass}`}>
                                 {deadlineStatus.label}
                               </span>
+                              {matchedPrograms.length > 0 && (
+                                <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200/80">
+                                  Recommended for {matchedPrograms.join(', ')}
+                                </span>
+                              )}
                             </div>
                             <p className="text-sm font-medium text-slate-700 mt-0.5 truncate">
                               {job.company}
@@ -1621,25 +1765,40 @@ const Employment = () => {
                       <div className="sm:col-span-2">
                         <label className="block text-sm font-medium text-gray-700 mb-1">
                           Target Programs / Courses *
+                          {lockedSingleProgram && (
+                            <span className="ml-2 inline-flex items-center rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700 ring-1 ring-blue-200">
+                              Fixed to {lockedSingleProgram}
+                            </span>
+                          )}
                         </label>
                         <FilterMenu
                           menuRef={modalProgramMenuRef}
                           isOpen={showModalProgramMenu}
                           setIsOpen={setShowModalProgramMenu}
+                          disabled={Boolean(lockedSingleProgram)}
                           buttonLabel="Target Programs"
                           selectedLabel={
-                            Array.isArray(formData.target_programs) && formData.target_programs.length > 0
-                              ? (formData.target_programs.includes('All Programs')
-                                  ? 'All Programs'
-                                  : `${formData.target_programs.length} selected`)
-                              : 'Select Target Programs'
+                            lockedSingleProgram
+                              ? lockedSingleProgram
+                              : Array.isArray(formData.target_programs) && formData.target_programs.length > 0
+                                ? (formData.target_programs.includes('All Programs')
+                                    ? 'All Programs'
+                                    : `${formData.target_programs.length} selected`)
+                                : 'Select Target Programs'
                           }
-                          selectedValues={Array.isArray(formData.target_programs) ? formData.target_programs : []}
+                          selectedValues={
+                            lockedSingleProgram
+                              ? [lockedSingleProgram]
+                              : Array.isArray(formData.target_programs)
+                                ? formData.target_programs
+                                : []
+                          }
                           multiSelect
                           showCheckboxes={false}
                           icon={<svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2a3 3 0 100 6 3 3 0 000-6zm-5 8a3 3 0 100 6 3 3 0 000-6zm10 0a3 3 0 100 6 3 3 0 000-6z" /></svg>}
-                          sections={programFilterSections}
+                          sections={modalProgramFilterSections}
                           onSelect={(value) => {
+                            if (lockedSingleProgram) return;
                             setFormData((prev) => {
                               const current = Array.isArray(prev.target_programs) ? prev.target_programs : [];
                               if (value === 'All Programs') {
@@ -1661,27 +1820,29 @@ const Employment = () => {
                           alignClass="left-0"
                         />
 
-                        {Array.isArray(formData.target_programs) && formData.target_programs.length > 0 && (
+                        {(lockedSingleProgram ? [lockedSingleProgram] : (Array.isArray(formData.target_programs) ? formData.target_programs : [])).length > 0 && (
                           <div className="mt-2 flex flex-wrap gap-1.5">
-                            {formData.target_programs.map((prog) => (
+                            {(lockedSingleProgram ? [lockedSingleProgram] : formData.target_programs).map((prog) => (
                               <span
                                 key={prog}
                                 className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800 ring-1 ring-blue-200"
                               >
                                 {prog}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setFormData((prev) => ({
-                                      ...prev,
-                                      target_programs: (prev.target_programs || []).filter((p) => p !== prog),
-                                    }))
-                                  }
-                                  className="ml-0.5 rounded-full text-blue-600 hover:text-blue-900"
-                                  aria-label={`Remove ${prog}`}
-                                >
-                                  ×
-                                </button>
+                                {!lockedSingleProgram && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setFormData((prev) => ({
+                                        ...prev,
+                                        target_programs: (prev.target_programs || []).filter((p) => p !== prog),
+                                      }))
+                                    }
+                                    className="ml-0.5 rounded-full text-blue-600 hover:text-blue-900"
+                                    aria-label={`Remove ${prog}`}
+                                  >
+                                    ×
+                                  </button>
+                                )}
                               </span>
                             ))}
                           </div>
@@ -1779,6 +1940,7 @@ const Employment = () => {
                   onClick={() => {
                     setShowJobDetail(false);
                     setSelectedJob(null);
+                    clearJobIdParam();
                   }}
                   className="inline-flex items-center rounded-full border border-blue-100 bg-white px-4 py-2 text-sm font-semibold text-blue-950 shadow-sm transition-all duration-200 hover:-translate-x-0.5 hover:border-blue-200 hover:bg-blue-50 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 >
@@ -1815,6 +1977,15 @@ const Employment = () => {
                         return (
                           <span className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${detailStatus.badgeClass}`}>
                             {detailStatus.label}
+                          </span>
+                        );
+                      })()}
+                      {(() => {
+                        const detailMatched = getMatchedProgramsForJob(selectedJob);
+                        if (detailMatched.length === 0) return null;
+                        return (
+                          <span className="inline-flex items-center rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                            Recommended for {detailMatched.join(', ')}
                           </span>
                         );
                       })()}

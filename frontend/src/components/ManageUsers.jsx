@@ -5,6 +5,7 @@ import { toast } from 'react-toastify';
 import UserLayout from './UserLayout';
 import FilterMenu from './FilterMenu';
 import MobileFilterButton from './MobileFilterButton';
+import { authService } from '../services/authService';
 
 const userFilterOptions = [
   { value: 'ALL', label: 'All Users' },
@@ -24,6 +25,8 @@ const ManageUsers = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const statusMenuRef = useRef(null);
   const token = localStorage.getItem('token');
+  const staffScope = authService.getStaffScope();
+  const isScopedStaff = Boolean(staffScope && !staffScope.isSystemWide);
 
   useEffect(() => {
     fetchUsers();
@@ -234,9 +237,26 @@ const ManageUsers = () => {
           <div className="px-4 py-5 sm:px-6 border-b border-gray-200">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2 className="text-xl font-semibold text-gray-900">Manage Users</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-semibold text-gray-900">Manage Users</h2>
+                  {staffScope && (
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                        staffScope.isSystemWide
+                          ? 'border-purple-200 bg-purple-50 text-purple-800'
+                          : 'border-blue-200 bg-blue-50 text-blue-800'
+                      }`}
+                    >
+                      {staffScope.isSystemWide
+                        ? 'Alumni Office • System-Wide'
+                        : `Scoped to ${staffScope.scopeLabel}`}
+                    </span>
+                  )}
+                </div>
                 <p className="mt-1 text-sm text-gray-500">
-                  Manage registered alumni accounts
+                  {isScopedStaff
+                    ? `Manage registered alumni accounts strictly within ${staffScope.scopeLabel}`
+                    : 'Manage all registered alumni accounts across the system'}
                 </p>
               </div>
               <div className="flex flex-col sm:flex-row gap-3">

@@ -386,7 +386,8 @@ const teacherOrOfficerAuthMiddleware = (req, res, next) => {
             include: {
               alumni: {
                 select: {
-                  batch: true
+                  batch: true,
+                  course: true
                 }
               }
             }
@@ -395,7 +396,11 @@ const teacherOrOfficerAuthMiddleware = (req, res, next) => {
           if (officers.length > 0) {
             const officer = officers.find(o => o.batch === o.alumni?.batch) || officers[0];
             req.isBatchOfficer = true;
-            req.batchOfficer = officer;
+            req.batchOfficer = {
+              ...officer,
+              program: officer.program || officer.alumni?.course || null,
+              is_overall_rep: false
+            };
             return next();
           }
         }

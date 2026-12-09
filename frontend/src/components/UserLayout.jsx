@@ -75,9 +75,10 @@ const adminNavItems = [
   },
   {
     path: "/teachers",
-    label: "Teachers",
+    label: "Staff & Roles",
     icon: "M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422A12.083 12.083 0 0118 14.5c0 2.485-2.686 4.5-6 4.5s-6-2.015-6-4.5c0-1.36.29-2.68.84-3.922L12 14z",
     role: "TEACHER",
+    systemWideOnly: true,
   },
   {
     path: "/activity-logs",
@@ -209,11 +210,13 @@ const UserLayout = ({ children }) => {
 
   const userRole = (authService.getRole() || "").toUpperCase();
   const isAdminSide = userRole === "TEACHER" || userRole === "ADMIN";
+  const staffScope = isAdminSide ? authService.getStaffScope() : null;
+  const isSystemWideAdmin = Boolean(staffScope?.isSystemWide);
 
   const visibleTop = topNavItems.filter((item) => !item.role || isAdminSide);
   const visibleMain = mainNavItems.filter((item) => !item.role || isAdminSide);
   const visibleAdmin = adminNavItems.filter(
-    (item) => !item.role || isAdminSide,
+    (item) => (!item.role || isAdminSide) && (!item.systemWideOnly || isSystemWideAdmin),
   );
 
   const isDesktopCollapsed = collapsed && isLargeScreen;
@@ -396,7 +399,7 @@ const UserLayout = ({ children }) => {
 
   const profileImage = getProfileImageSrc(user);
   const displayName = getUserDisplayName(user);
-  const roleLabel = getRoleLabel(userRole);
+  const roleLabel = staffScope?.roleTitle || getRoleLabel(userRole);
 
   const renderProfileAvatar = () =>
     profileImage ? (

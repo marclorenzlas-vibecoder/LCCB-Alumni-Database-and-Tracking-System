@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { API_BASE_URL } from '../config/apiBaseUrl';
+import { resolveStaffScope } from '../config/staffScopes';
 
 // API URL for auth endpoints
 const API_URL = `${API_BASE_URL}/auth`;
@@ -244,5 +245,37 @@ export const authService = {
     } catch {
       return null;
     }
+  },
+
+  getOfficerProgram: () => {
+    const userStr = localStorage.getItem('user');
+    if (!userStr) return null;
+    try {
+      const user = JSON.parse(userStr);
+      const program =
+        user.officer?.program ||
+        user.batchOfficer?.program ||
+        user.officer?.alumni?.course ||
+        user.alumni?.course ||
+        null;
+      return program ? String(program).trim() : null;
+    } catch {
+      return null;
+    }
+  },
+
+  getStaffScope: () => {
+    if (!authService.isTeacher()) return null;
+    const user = authService.getCurrentUser();
+    if (!user) return null;
+    if (user.staffScope && typeof user.staffScope === 'object') {
+      return user.staffScope;
+    }
+    return resolveStaffScope(user.department);
+  },
+
+  isAlumniOffice: () => {
+    const scope = authService.getStaffScope();
+    return Boolean(scope?.isSystemWide);
   }
 };

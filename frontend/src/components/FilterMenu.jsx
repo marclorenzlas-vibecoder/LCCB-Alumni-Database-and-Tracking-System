@@ -18,7 +18,9 @@ const FilterMenu = ({
   panelWidthClass = 'w-80',
   menuWidthClass,
   panelMaxHeightClass = 'max-h-80',
-  alignClass = 'right-0'
+  alignClass = 'right-0',
+  disabled = false,
+  buttonClassName = ''
 }) => {
   const hasSelection = multiSelect
     ? (selectedValues && selectedValues.length > 0)
@@ -45,10 +47,11 @@ const FilterMenu = ({
     <div ref={menuRef} className={`relative ${menuWidthClass || panelWidthClass}`}>
       <button
         type="button"
-        onClick={() => setIsOpen((prev) => !prev)}
-        className={`flex w-full items-center justify-between gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm shadow-sm transition hover:border-gray-400 ${hasSelection ? 'text-gray-900' : 'text-gray-700'} focus:outline-none focus:border-blue-500 focus:ring-0`}
+        disabled={disabled}
+        onClick={() => { if (!disabled) setIsOpen((prev) => !prev); }}
+        className={`flex w-full items-center justify-between gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm shadow-sm transition hover:border-gray-400 ${hasSelection ? 'text-gray-900' : 'text-gray-700'} focus:outline-none focus:border-blue-500 focus:ring-0 disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed disabled:hover:border-gray-300 ${buttonClassName}`}
         aria-haspopup="listbox"
-        aria-expanded={isOpen}
+        aria-expanded={!disabled && isOpen}
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent bg-transparent text-blue-600">
@@ -67,7 +70,7 @@ const FilterMenu = ({
         )}
       </button>
 
-      {isOpen && (
+      {!disabled && isOpen && (
         <div className={`dropdown-menu-panel absolute ${alignClass} top-full z-30 mt-2 ${panelWidthClass} overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl`}>
           {panelTitle && (
           <div className="flex items-center justify-between gap-3 border-b border-gray-100 px-4 py-2.5">

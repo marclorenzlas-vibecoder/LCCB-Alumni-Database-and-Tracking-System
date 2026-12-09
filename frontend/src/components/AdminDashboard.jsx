@@ -5,6 +5,7 @@ import { toast } from 'react-toastify';
 import { API_BASE_URL, IMAGE_BASE_URL } from '../config/apiBaseUrl';
 import UserLayout from './UserLayout';
 import statsService from '../services/statsService';
+import { authService } from '../services/authService';
 import { realtimeClient } from '../services/realtimeClient';
 import { groupSectionDefinitions } from '../config/groupSections';
 import ConfirmModal from './ConfirmModal';
@@ -63,6 +64,16 @@ const cardIcons = {
     <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
       <path strokeLinecap="round" strokeLinejoin="round" d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" />
     </svg>
+  ),
+  'Staff & Roles': (
+    <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z" />
+    </svg>
+  ),
+  'Open Program Jobs': (
+    <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M21 13.255A23.931 23.931 0 0112 15c-3.183 0-6.22-.62-9-1.745M16 6V4a2 2 0 00-2-2h-4a2 2 0 00-2 2v2m4 6h.01M5 20h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+    </svg>
   )
 };
 
@@ -83,6 +94,32 @@ const AdminDashboard = ({ pendingOnly = false }) => {
   const [verificationStatus, setVerificationStatus] = useState({});
   const [expandedProgramUsageKey, setExpandedProgramUsageKey] = useState('');
   const [selectedLevelKey, setSelectedLevelKey] = useState('COLLEGE');
+  const [selectedUsageLevelKey, setSelectedUsageLevelKey] = useState('COLLEGE');
+  const [exportingReport, setExportingReport] = useState(false);
+
+  const staffScope = adminStats?.staffScope || authService.getStaffScope();
+  const isScopedStaff = Boolean(staffScope && !staffScope.isSystemWide);
+
+  useEffect(() => {
+    if (!staffScope || staffScope.isSystemWide) return;
+    const normalizedAllowed = (staffScope.allowedLevels || []).map((l) =>
+      String(l).toUpperCase() === 'NIGHT_HIGH' ? 'INTEGRATED_SCHOOL' : String(l).toUpperCase()
+    );
+    if (normalizedAllowed.length > 0 && !normalizedAllowed.includes(selectedLevelKey)) {
+      setSelectedLevelKey(normalizedAllowed[0]);
+    }
+    const allowedUsage = normalizedAllowed.filter((l) => ['COLLEGE', 'ETEEAP', 'GRAD_SCHOOL'].includes(l));
+    if (allowedUsage.length > 0 && !allowedUsage.includes(selectedUsageLevelKey)) {
+      setSelectedUsageLevelKey(allowedUsage[0]);
+    }
+  }, [staffScope, selectedLevelKey, selectedUsageLevelKey]);
+
+  useEffect(() => {
+    const usageRows = Array.isArray(adminStats?.programUsageInCareer) ? adminStats.programUsageInCareer : [];
+    if (isScopedStaff && usageRows.length === 1 && !expandedProgramUsageKey) {
+      setExpandedProgramUsageKey(usageRows[0].program);
+    }
+  }, [isScopedStaff, adminStats, expandedProgramUsageKey]);
   const [confirmModal, setConfirmModal] = useState({
     isOpen: false,
     title: '',
@@ -180,8 +217,10 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
   const programLevelLabels = {
     COLLEGE: 'College',
+    SENIOR_HIGH: 'Senior High School',
     ETEEAP: 'ETEEAP',
-    GRAD_SCHOOL: 'Graduate School'
+    GRAD_SCHOOL: 'Graduate School',
+    INTEGRATED_SCHOOL: 'Integrated School'
   };
 
   const levelTabs = [
@@ -582,15 +621,181 @@ const AdminDashboard = ({ pendingOnly = false }) => {
       </div>
     );
   };
-  const overviewCards = [
-    { label: 'Total Alumni', value: formatCount(adminStats?.totalAlumni), note: 'Verified alumni directory entries', tone: 'blue' },
-    { label: 'Pending Requests', value: formatCount(adminStats?.pendingRegistrations), note: 'Waiting for admin review', tone: 'blue' },
+  const handleExportCsvReport = async () => {
+    try {
+      setExportingReport(true);
+      const report = await statsService.getAdminReport();
+      const rows = Array.isArray(report?.rows) ? report.rows : [];
+      const headers = [
+        'School ID',
+        'Full Name',
+        'Email',
+        'Contact Number',
+        'Level',
+        'Program',
+        'Batch',
+        'Graduation Year',
+        'Current Position',
+        'Company',
+        'Location',
+        'Account Status',
+        'Career Alignment'
+      ];
+      const escapeCsv = (val) => {
+        const s = String(val ?? '').replace(/"/g, '""');
+        return `"${s}"`;
+      };
+      const csvLines = [
+        headers.map(escapeCsv).join(','),
+        ...rows.map((r) =>
+          [
+            r.studentId,
+            r.fullName,
+            r.email,
+            r.contactNumber,
+            r.level,
+            r.program,
+            r.batch,
+            r.graduationYear,
+            r.currentPosition,
+            r.company,
+            r.location,
+            r.accountStatus,
+            r.careerAlignment
+          ]
+            .map(escapeCsv)
+            .join(',')
+        )
+      ];
+      const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const slug = String(staffScope?.scopeKey || 'system_wide')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_');
+      link.href = url;
+      link.setAttribute('download', `lccb_alumni_report_${slug}_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast.success(`Exported ${rows.length} graduate record${rows.length === 1 ? '' : 's'} to CSV.`);
+    } catch (err) {
+      console.error('Error exporting CSV report:', err);
+      toast.error('Failed to export report');
+    } finally {
+      setExportingReport(false);
+    }
+  };
 
-    { label: 'Approved Alumni', value: formatCount(adminStats?.approvedAlumni), note: 'Approved account records', tone: 'blue' },
-    { label: 'Active Members', value: formatCount(adminStats?.activeMembers), note: 'Currently online sessions', tone: 'blue' },
-    { label: 'Upcoming Events', value: formatCount(adminStats?.upcomingEvents), note: 'Scheduled and current events', tone: 'blue' },
-    { label: 'Teachers', value: formatCount(adminStats?.teachers), note: 'Teacher accounts in the system', tone: 'blue' }
-  ];
+  const handlePrintReport = async () => {
+    try {
+      setExportingReport(true);
+      const report = await statsService.getAdminReport();
+      const rows = Array.isArray(report?.rows) ? report.rows : [];
+      const scopeTitle = staffScope?.isSystemWide
+        ? 'Alumni Office — System-Wide Graduate & Employability Report'
+        : `${staffScope?.roleTitle || 'Department'} — Graduate & Employability Report (${staffScope?.scopeLabel || ''})`;
+      const esc = (v) =>
+        String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+
+      const win = window.open('', '_blank', 'width=1080,height=800');
+      if (!win) {
+        toast.warning('Please allow pop-ups to print the report.');
+        return;
+      }
+      win.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <title>${esc(scopeTitle)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; padding: 28px; }
+    h1 { font-size: 20px; margin: 0 0 4px; color: #1e3a8a; }
+    p.meta { font-size: 12px; color: #475569; margin: 0 0 18px; }
+    .summary { display: flex; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+    .box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 14px; min-width: 130px; }
+    .box .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; font-weight: 700; }
+    .box .val { font-size: 20px; font-weight: 800; margin-top: 2px; color: #0f172a; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    th, td { border: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
+    th { background: #f1f5f9; font-weight: 700; text-transform: uppercase; font-size: 10px; color: #334155; }
+    tr:nth-child(even) td { background: #f8fafc; }
+    @media print { body { padding: 12px; } }
+  </style>
+</head>
+<body>
+  <h1>${esc(scopeTitle)}</h1>
+  <p class="meta">Generated on ${esc(new Date().toLocaleString())} · Total Graduates in Scope: ${rows.length}</p>
+  <div class="summary">
+    <div class="box"><div class="lbl">Total Graduates</div><div class="val">${rows.length}</div></div>
+    <div class="box"><div class="lbl">Approved Accounts</div><div class="val">${esc(adminStats?.approvedAlumni ?? 0)}</div></div>
+    <div class="box"><div class="lbl">Related Career</div><div class="val">${rows.filter((r) => r.careerAlignment === 'Related to Program').length}</div></div>
+    <div class="box"><div class="lbl">Open Jobs</div><div class="val">${esc(adminStats?.openJobs ?? 0)}</div></div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>School ID</th>
+        <th>Full Name</th>
+        <th>Program</th>
+        <th>Batch</th>
+        <th>Position & Company</th>
+        <th>Career Alignment</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${
+        rows.length === 0
+          ? '<tr><td colspan="7" style="text-align:center;padding:16px;">No graduate records found for this scope.</td></tr>'
+          : rows
+              .map(
+                (r, idx) => `<tr>
+                  <td>${idx + 1}</td>
+                  <td>${esc(r.studentId || '—')}</td>
+                  <td><strong>${esc(r.fullName)}</strong><br/><span style="color:#64748b">${esc(r.email)}</span></td>
+                  <td>${esc(r.program)}</td>
+                  <td>${esc(r.batch || '—')}</td>
+                  <td>${esc([r.currentPosition, r.company].filter(Boolean).join(' at ') || 'Not specified')}</td>
+                  <td>${esc(r.careerAlignment)}</td>
+                </tr>`
+              )
+              .join('')
+      }
+    </tbody>
+  </table>
+  <script>window.onload = () => { window.focus(); window.print(); };</script>
+</body>
+</html>`);
+      win.document.close();
+    } catch (err) {
+      console.error('Error printing report:', err);
+      toast.error('Failed to generate printable report');
+    } finally {
+      setExportingReport(false);
+    }
+  };
+
+  const overviewCards = isScopedStaff
+    ? [
+        { label: 'Total Alumni', value: formatCount(adminStats?.totalAlumni), note: `Graduates in ${staffScope?.scopeLabel || 'your program'}`, tone: 'blue' },
+        { label: 'Pending Requests', value: formatCount(adminStats?.pendingRegistrations), note: `Pending ${staffScope?.scopeLabel || 'program'} registrations`, tone: 'blue' },
+        { label: 'Approved Alumni', value: formatCount(adminStats?.approvedAlumni), note: `Approved ${staffScope?.scopeLabel || 'program'} accounts`, tone: 'blue' },
+        { label: 'Open Program Jobs', value: formatCount(adminStats?.openJobs), note: `Approved jobs tagged for ${staffScope?.scopeLabel || 'your program'}`, tone: 'blue' },
+        { label: 'Upcoming Events', value: formatCount(adminStats?.upcomingEvents), note: 'Scheduled school & alumni events', tone: 'blue' },
+        { label: 'Active Members', value: formatCount(adminStats?.activeMembers), note: 'Currently online alumni sessions', tone: 'blue' }
+      ]
+    : [
+        { label: 'Total Alumni', value: formatCount(adminStats?.totalAlumni), note: 'Verified alumni directory entries (all programs)', tone: 'blue' },
+        { label: 'Pending Requests', value: formatCount(adminStats?.pendingRegistrations), note: 'Waiting for admin review', tone: 'blue' },
+        { label: 'Approved Alumni', value: formatCount(adminStats?.approvedAlumni), note: 'Approved account records', tone: 'blue' },
+        { label: 'Active Members', value: formatCount(adminStats?.activeMembers), note: 'Currently online sessions', tone: 'blue' },
+        { label: 'Upcoming Events', value: formatCount(adminStats?.upcomingEvents), note: 'Scheduled and current events', tone: 'blue' },
+        { label: 'Staff & Roles', value: formatCount(adminStats?.teachers), note: 'Alumni Office, Deans & Program Heads', tone: 'blue' }
+      ];
 
   const monthlyActivity = Array.isArray(adminStats?.monthlyActivity) ? adminStats.monthlyActivity : [];
   const maxMonthlyValue = Math.max(1, ...monthlyActivity.flatMap((entry) => [entry.submitted || 0, entry.approved || 0]));
@@ -609,22 +814,77 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
         {/* Page Header */}
         {!pendingOnly && (
-        <div className="flex flex-col gap-1 border-b border-slate-200 pb-5 sm:flex-row sm:items-end sm:justify-between">
+        <div className="flex flex-col gap-3 border-b border-slate-200 pb-5 lg:flex-row lg:items-end lg:justify-between">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-400">Admin Dashboard</p>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{greeting}, Admin</h1>
-            <p className="mt-1 text-sm text-slate-500">Here&apos;s an overview of your alumni system for {now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-400">
+                Admin Dashboard &amp; Reports
+              </p>
+              {staffScope && (
+                <span
+                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                    staffScope.isSystemWide
+                      ? 'border-purple-200 bg-purple-50 text-purple-800'
+                      : 'border-blue-200 bg-blue-50 text-blue-800'
+                  }`}
+                >
+                  {staffScope.isSystemWide
+                    ? 'Alumni Office • System-Wide View'
+                    : `Scoped View • ${staffScope.roleTitle}`}
+                </span>
+              )}
+            </div>
+            <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-slate-900">
+              {greeting}, {staffScope?.roleTitle || 'Admin'}
+            </h1>
+            <p className="mt-1 text-sm text-slate-500">
+              {isScopedStaff ? (
+                <>
+                  Viewing graduates, analytics, employability tracking, and reports strictly restricted to{' '}
+                  <span className="font-semibold text-slate-800">{staffScope.scopeLabel}</span>.
+                </>
+              ) : (
+                <>
+                  Overall system-wide overview across all LCCB departments and programs for{' '}
+                  {now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.
+                </>
+              )}
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={() => { fetchPendingUsers(); fetchAdminStats(); }}
-            className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 sm:self-auto"
-          >
-            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v6h6M20 20v-6h-6M5 19A9 9 0 0119 5M19 5h-4M5 19h4" />
-            </svg>
-            Refresh
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            <button
+              type="button"
+              disabled={exportingReport || statsLoading}
+              onClick={handleExportCsvReport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 shadow-xs transition hover:bg-blue-100 disabled:opacity-60"
+            >
+              <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V4" />
+              </svg>
+              Export CSV Report
+            </button>
+            <button
+              type="button"
+              disabled={exportingReport || statsLoading}
+              onClick={handlePrintReport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50 disabled:opacity-60"
+            >
+              <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 9V2h12v7M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v8H6v-8z" />
+              </svg>
+              Print Report
+            </button>
+            <button
+              type="button"
+              onClick={() => { fetchPendingUsers(); fetchAdminStats(); }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition hover:bg-slate-50"
+            >
+              <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v6h6M20 20v-6h-6M5 19A9 9 0 0119 5M19 5h-4M5 19h4" />
+              </svg>
+              Refresh
+            </button>
+          </div>
         </div>
         )}
 
@@ -651,6 +911,122 @@ const AdminDashboard = ({ pendingOnly = false }) => {
         )}
 
         {!pendingOnly && (() => {
+          const isSingleProgramScope = Boolean(
+            isScopedStaff && Array.isArray(staffScope?.allowedPrograms) && staffScope.allowedPrograms.length === 1
+          );
+
+          if (isSingleProgramScope) {
+            const singleProgramName = staffScope.allowedPrograms[0];
+            const batchRows = Array.isArray(adminStats?.alumniByBatch) ? adminStats.alumniByBatch : [];
+            const totalBatchAlumni = batchRows.reduce((sum, r) => sum + (r.count || 0), 0);
+            const batchListDesc = [...batchRows].sort((a, b) => {
+              if (a.batch === 'Unspecified') return 1;
+              if (b.batch === 'Unspecified') return -1;
+              return Number(b.batch) - Number(a.batch);
+            });
+
+            return (
+              <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+                <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-5">
+                  <div>
+                    <p className="text-xs uppercase tracking-[0.24em] font-semibold text-slate-500">Batch Cohort Analytics</p>
+                    <h2 className="mt-1.5 text-2xl font-bold tracking-tight text-slate-900">
+                      {singleProgramName} Graduates by Batch Year
+                    </h2>
+                    <p className="mt-1 text-sm text-slate-500">
+                      Distribution of registered {singleProgramName} graduates across batch years.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center rounded-full bg-blue-50 px-3 py-1 text-xs font-bold text-blue-800 ring-1 ring-blue-200">
+                      {formatCount(totalBatchAlumni)} Alumni
+                    </span>
+                    <span className="inline-flex items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
+                      {batchRows.filter((b) => b.batch !== 'Unspecified').length} Batches
+                    </span>
+                  </div>
+                </div>
+
+                {statsLoading ? (
+                  <div className="mt-6 h-72 w-full animate-pulse rounded-2xl bg-slate-100" />
+                ) : batchRows.length === 0 ? (
+                  <div className="mt-8 py-12 text-center text-sm font-medium text-slate-500">
+                    No batch data available for {singleProgramName} yet.
+                  </div>
+                ) : (
+                  <div className="mt-6 flex flex-col gap-6 lg:flex-row lg:items-start">
+                    {/* Bar Chart */}
+                    <div className="h-72 w-full lg:w-2/3">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={batchRows} margin={{ top: 10, right: 16, left: -12, bottom: 4 }}>
+                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                          <XAxis
+                            dataKey="batch"
+                            tick={{ fill: '#475569', fontSize: 12, fontWeight: 600 }}
+                            axisLine={{ stroke: '#cbd5e1' }}
+                            tickLine={false}
+                          />
+                          <YAxis
+                            allowDecimals={false}
+                            tick={{ fill: '#64748b', fontSize: 12 }}
+                            axisLine={false}
+                            tickLine={false}
+                          />
+                          <Tooltip
+                            cursor={{ fill: '#eff6ff' }}
+                            contentStyle={{
+                              backgroundColor: '#0f172a',
+                              borderRadius: '12px',
+                              border: 'none',
+                              color: '#fff',
+                              boxShadow: '0 10px 15px -3px rgba(0,0,0,0.2)',
+                              padding: '10px 14px'
+                            }}
+                            formatter={(value) => [`${value} alumni`, singleProgramName]}
+                            labelFormatter={(label) => (label === 'Unspecified' ? 'Batch Unspecified' : `Batch ${label}`)}
+                          />
+                          <Bar dataKey="count" fill="#2563eb" radius={[8, 8, 0, 0]} maxBarSize={44} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+
+                    {/* Batch Breakdown List */}
+                    <div className="flex-1 space-y-2 lg:max-h-72 lg:overflow-y-auto pr-1">
+                      {batchListDesc.map((item) => {
+                        const pct = totalBatchAlumni > 0 ? Math.round((item.count / totalBatchAlumni) * 100) : 0;
+                        return (
+                          <div
+                            key={item.batch}
+                            className="flex items-center gap-3 rounded-xl border border-slate-100 bg-slate-50/70 px-4 py-2.5 transition hover:bg-white hover:shadow-xs"
+                          >
+                            <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-blue-600" />
+                            <span className="flex-1 truncate text-sm font-semibold text-slate-800">
+                              {item.batch === 'Unspecified' ? 'Unspecified Batch' : `Batch ${item.batch}`}
+                            </span>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <div className="hidden w-20 sm:block">
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                                  <div
+                                    className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                              <span className="w-9 text-right text-xs font-bold text-slate-500">{pct}%</span>
+                              <span className="min-w-[40px] rounded-full bg-blue-600 px-2.5 py-0.5 text-center text-xs font-bold text-white">
+                                {formatCount(item.count)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          }
+
           const PROGRAM_COLORS = {
             BSIT: '#f59e0b',
             SSLATE: '#3b82f6',
@@ -667,13 +1043,24 @@ const AdminDashboard = ({ pendingOnly = false }) => {
             ? adminStats.alumniByLevelAndProgram
             : [];
 
-          const levelButtons = [
+          const allLevelButtons = [
             { key: 'COLLEGE', label: 'College' },
             { key: 'SENIOR_HIGH', label: 'Senior High' },
             { key: 'ETEEAP', label: 'ETEEAP' },
             { key: 'GRAD_SCHOOL', label: 'Grad School' },
             { key: 'INTEGRATED_SCHOOL', label: 'Integrated School' }
           ];
+          const allowedLevelKeys =
+            isScopedStaff && Array.isArray(staffScope?.allowedLevels)
+              ? new Set(
+                  staffScope.allowedLevels.map((l) =>
+                    String(l).toUpperCase() === 'NIGHT_HIGH' ? 'INTEGRATED_SCHOOL' : String(l).toUpperCase()
+                  )
+                )
+              : null;
+          const levelButtons = allowedLevelKeys
+            ? allLevelButtons.filter((b) => allowedLevelKeys.has(b.key))
+            : allLevelButtons;
 
           const activeLevelData = levelDataList2.find((g) => g.key === selectedLevelKey);
           const allLevelPrograms = activeLevelData ? activeLevelData.programs : [];
@@ -859,6 +1246,58 @@ const AdminDashboard = ({ pendingOnly = false }) => {
             <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Employability Tracking</p>
             <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900">Program Usage in Career</h2>
             <p className="mt-2 text-sm text-slate-500">Tracks whether current or latest employment is related to each alumnus&apos;s academic program.</p>
+
+            {(() => {
+              const allUsageButtons = [
+                { key: 'COLLEGE', label: 'College' },
+                { key: 'ETEEAP', label: 'ETEEAP' },
+                { key: 'GRAD_SCHOOL', label: 'Grad School' }
+              ];
+              const allowedUsageSet =
+                isScopedStaff && Array.isArray(staffScope?.allowedLevels)
+                  ? new Set(staffScope.allowedLevels.map((l) => String(l).toUpperCase()))
+                  : null;
+              const usageButtons = allowedUsageSet
+                ? allUsageButtons.filter((b) => allowedUsageSet.has(b.key))
+                : allUsageButtons;
+
+              if (usageButtons.length === 0) return null;
+
+              return (
+                <div className="mt-5 flex flex-wrap gap-2">
+                  {usageButtons.map((btn) => {
+                    const count = programUsageInCareer
+                      .filter((row) => (programToLevel.get(row.program) || 'COLLEGE') === btn.key)
+                      .reduce((sum, r) => sum + (r.total || 0), 0);
+                    const isActive = selectedUsageLevelKey === btn.key;
+                    return (
+                      <button
+                        key={btn.key}
+                        type="button"
+                        onClick={() => {
+                          setSelectedUsageLevelKey(btn.key);
+                          setExpandedProgramUsageKey('');
+                        }}
+                        className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-all ${
+                          isActive
+                            ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/25 ring-2 ring-blue-600 ring-offset-1'
+                            : 'border border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700'
+                        }`}
+                      >
+                        <span>{btn.label}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                            isActive ? 'bg-white/25 text-white' : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
 
           {statsLoading ? (
@@ -876,7 +1315,12 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                   ETEEAP: { bar: 'bg-violet-600', chip: 'bg-violet-50 text-violet-700 ring-violet-200' },
                   GRAD_SCHOOL: { bar: 'bg-teal-600', chip: 'bg-teal-50 text-teal-700 ring-teal-200' }
                 };
-                const groups = programUsageInCareer.reduce((acc, row) => {
+                const filteredUsageRows = selectedUsageLevelKey
+                  ? programUsageInCareer.filter(
+                      (row) => (programToLevel.get(row.program) || 'COLLEGE') === selectedUsageLevelKey
+                    )
+                  : programUsageInCareer;
+                const groups = filteredUsageRows.reduce((acc, row) => {
                   const levelKey = programToLevel.get(row.program) || 'COLLEGE';
                   let group = acc.find((g) => g.level === levelKey);
                   if (!group) {
@@ -886,6 +1330,14 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                   group.rows.push(row);
                   return acc;
                 }, []);
+
+                if (groups.length === 0) {
+                  return (
+                    <div className="px-4 py-10 text-center text-sm text-slate-500 sm:px-5">
+                      No program usage records available for {programLevelLabels[selectedUsageLevelKey] || 'this level'} yet.
+                    </div>
+                  );
+                }
 
                 return (
                   <div className="space-y-6 p-4 sm:p-5">
@@ -1090,7 +1542,9 @@ const AdminDashboard = ({ pendingOnly = false }) => {
             </>
           ) : (
             <div className="px-4 py-10 text-center text-sm text-slate-500 sm:px-5">
-              No reviewed employment classifications yet.
+              {isScopedStaff
+                ? `Degree-to-career alignment tracking applies to College, ETEEAP, and Graduate School programs. Use "Export CSV Report" or "Print Report" above for full ${staffScope?.scopeLabel || 'department'} graduate records.`
+                : 'No reviewed employment classifications yet.'}
             </div>
           )}
         </section>
@@ -1100,11 +1554,28 @@ const AdminDashboard = ({ pendingOnly = false }) => {
         <div className="bg-white shadow sm:rounded-lg">
           <div className="px-4 py-5 sm:px-6 border-b border-gray-200 flex items-center justify-between flex-wrap gap-4">
             <div>
-              <h2 className="text-xl font-semibold text-gray-900">
-                Pending Requests {loading ? '' : `(${pendingUsers.length + pendingAchievements.length + pendingJobs.length})`}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xl font-semibold text-gray-900">
+                  Pending Requests {loading ? '' : `(${pendingUsers.length + pendingAchievements.length + pendingJobs.length})`}
+                </h2>
+                {staffScope && (
+                  <span
+                    className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                      staffScope.isSystemWide
+                        ? 'border-purple-200 bg-purple-50 text-purple-800'
+                        : 'border-blue-200 bg-blue-50 text-blue-800'
+                    }`}
+                  >
+                    {staffScope.isSystemWide
+                      ? 'System-Wide Queue'
+                      : `Scoped to ${staffScope.scopeLabel}`}
+                  </span>
+                )}
+              </div>
               <p className="mt-1 text-sm text-gray-500">
-                Review registrations, achievement posts, and employment posts before approving or rejecting them.
+                {isScopedStaff
+                  ? `Showing pending registrations, achievements, and employment posts strictly for ${staffScope.scopeLabel}.`
+                  : 'Review registrations, achievement posts, and employment posts before approving or rejecting them.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

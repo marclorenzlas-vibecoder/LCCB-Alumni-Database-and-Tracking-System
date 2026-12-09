@@ -1,6 +1,18 @@
 const express = require('express');
 const { event_status } = require('@prisma/client');
 const { getLimiterStatus } = require('../services/activeUserLimiter');
+const { teacherAuthMiddleware } = require('../middleware/auth');
+const {
+  getEducationHistoryByAlumniIds,
+  getEducationHistoryWithFallback
+} = require('../utils/educationHistory');
+const {
+  getRequestStaffScope,
+  doesAlumniRecordMatchScope,
+  doesLevelAndProgramMatchScope,
+  doesRegistrationMatchScope,
+  doesJobMatchScope
+} = require('../utils/staffScope');
 const { groupSectionDefinitions } = require('../config/groupSections.json');
 
 const router = express.Router();
@@ -94,11 +106,20 @@ const getAlumniDisplayName = (alumni = {}) => (
   [alumni.first_name, alumni.last_name].filter(Boolean).join(' ').trim() || 'Unnamed Alumni'
 );
 
-const shouldIncludeProgramUsageAlumni = (alumni = {}) => {
-  return PROGRAM_USAGE_PROGRAMS.has(normalizeProgramUsageProgram(alumni.course));
+const resolveAlumniUsageProgram = (alumni = {}) => {
+  const normalized = normalizeProgramUsageProgram(alumni.course);
+  if (PROGRAM_USAGE_PROGRAMS.has(normalized)) return normalized;
+  const lvl = String(alumni.level || '').trim().toUpperCase();
+  if (lvl === 'SENIOR_HIGH' || lvl === 'SENIOR_HIGH_SCHOOL') return 'Senior High School';
+  if (lvl === 'NIGHT_HIGH') return 'Night High';
+  return normalized;
 };
 
-const buildProgramUsageInCareer = (careers = [], allAlumni = []) => {
+const shouldIncludeProgramUsageAlumni = (alumni = {}) => {
+  return PROGRAM_USAGE_PROGRAMS.has(resolveAlumniUsageProgram(alumni));
+};
+
+const buildProgramUsageInCareer = (careers = [], allAlumni = [], scope = null) => {
   const latestCareerByAlumni = new Map();
 
   careers.forEach((career) => {
@@ -107,8 +128,17 @@ const buildProgramUsageInCareer = (careers = [], allAlumni = []) => {
     latestCareerByAlumni.set(alumniId, career);
   });
 
+  const allowedProgramsLower =
+    scope && !scope.isSystemWide && Array.isArray(scope.allowedPrograms)
+      ? new Set(scope.allowedPrograms.map((p) => normalizeProgramUsageProgram(p).toLowerCase()))
+      : null;
+
+  const targetProgramRows = allowedProgramsLower
+    ? PROGRAM_USAGE_PROGRAM_ROWS.filter((p) => allowedProgramsLower.has(p.toLowerCase()))
+    : PROGRAM_USAGE_PROGRAM_ROWS;
+
   const programs = new Map(
-    PROGRAM_USAGE_PROGRAM_ROWS.map((program) => [program, {
+    targetProgramRows.map((program) => [program, {
       program,
       using: [],
       notUsing: [],
@@ -125,7 +155,7 @@ const buildProgramUsageInCareer = (careers = [], allAlumni = []) => {
 
     const career = latestCareerByAlumni.get(alumniRecord.id);
     const alignment = String(career?.program_alignment || '').toUpperCase();
-    const program = normalizeProgramUsageProgram(alumniRecord.course);
+    const program = resolveAlumniUsageProgram(alumniRecord);
 
     const row = programs.get(program);
     if (!row) return;
@@ -215,6 +245,10 @@ router.get('/home', async (req, res) => {
 
 router.get('/home-snapshot', async (req, res) => {
   try {
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE "job_posting" ADD COLUMN IF NOT EXISTS "target_programs" JSONB NOT NULL DEFAULT \'[]\'::jsonb'
+    ).catch(() => {});
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
@@ -282,10 +316,12 @@ router.get('/home-snapshot', async (req, res) => {
         }))
       ),
       
-      // Top 3 approved job postings (excluding pending/rejected)
+      // Approved job postings for dashboard matching & preview (excluding pending/rejected)
       prisma.$queryRawUnsafe(`
         SELECT jp.id, jp.posted_by_alumni_id, jp.posted_by_user_id, jp.job_title, jp.company,
-               jp.location, jp.department, jp.job_type, jp.salary_range, jp.description,
+               jp.location, jp.department,
+               COALESCE(jp.target_programs, '[]'::jsonb) AS target_programs,
+               jp.job_type, jp.salary_range, jp.description,
                jp.application_url, jp.application_deadline, jp.created_at,
                jp.approval_status::text AS approval_status,
                a.id AS alumni_ref_id, a.first_name, a.last_name, a.email
@@ -293,27 +329,38 @@ router.get('/home-snapshot', async (req, res) => {
         LEFT JOIN alumni a ON a.id = jp.posted_by_alumni_id
         WHERE jp.approval_status = 'APPROVED'
         ORDER BY jp.created_at DESC NULLS LAST, jp.id DESC
-        LIMIT 3
+        LIMIT 15
       `).then((rows) =>
-        rows.map((row) => ({
-          id: row.id,
-          posted_by_alumni_id: row.posted_by_alumni_id,
-          posted_by_user_id: row.posted_by_user_id,
-          job_title: row.job_title,
-          company: row.company,
-          location: row.location,
-          department: row.department,
-          job_type: row.job_type,
-          salary_range: row.salary_range,
-          description: row.description,
-          application_url: row.application_url,
-          application_deadline: row.application_deadline,
-          created_at: row.created_at,
-          approval_status: row.approval_status,
-          alumni: row.alumni_ref_id
-            ? { id: row.alumni_ref_id, first_name: row.first_name, last_name: row.last_name, email: row.email }
-            : null
-        }))
+        rows.map((row) => {
+          let parsedPrograms = row.target_programs;
+          if (typeof parsedPrograms === 'string') {
+            try {
+              parsedPrograms = JSON.parse(parsedPrograms);
+            } catch {
+              parsedPrograms = parsedPrograms.split(',').map((s) => s.trim()).filter(Boolean);
+            }
+          }
+          return {
+            id: row.id,
+            posted_by_alumni_id: row.posted_by_alumni_id,
+            posted_by_user_id: row.posted_by_user_id,
+            job_title: row.job_title,
+            company: row.company,
+            location: row.location,
+            department: row.department,
+            target_programs: Array.isArray(parsedPrograms) ? parsedPrograms : [],
+            job_type: row.job_type,
+            salary_range: row.salary_range,
+            description: row.description,
+            application_url: row.application_url,
+            application_deadline: row.application_deadline,
+            created_at: row.created_at,
+            approval_status: row.approval_status,
+            alumni: row.alumni_ref_id
+              ? { id: row.alumni_ref_id, first_name: row.first_name, last_name: row.last_name, email: row.email }
+              : null
+          };
+        })
       ),
       
       // Top 3 donations (newest first)
@@ -360,13 +407,28 @@ const LEVEL_CONFIG = [
   { key: 'INTEGRATED_SCHOOL', label: 'Integrated School' }
 ];
 
-const buildAlumniByLevelAndProgram = (alumniRows = []) => {
+const buildAlumniByLevelAndProgram = (alumniRows = [], scope = null) => {
   const levelMap = new Map();
+  const allowedLevelsUpper =
+    scope && !scope.isSystemWide && Array.isArray(scope.allowedLevels)
+      ? new Set(
+          scope.allowedLevels.map((lvl) => {
+            const u = String(lvl).toUpperCase();
+            return u === 'NIGHT_HIGH' ? 'INTEGRATED_SCHOOL' : u;
+          })
+        )
+      : null;
+  const allowedProgramsLower =
+    scope && !scope.isSystemWide && Array.isArray(scope.allowedPrograms)
+      ? new Set(scope.allowedPrograms.map((p) => normalizeProgramUsageProgram(p).toLowerCase()))
+      : null;
 
   groupSectionDefinitions.forEach((sec) => {
+    if (allowedLevelsUpper && !allowedLevelsUpper.has(sec.key)) return;
     const programCounts = new Map();
     sec.items.forEach((item) => {
       const norm = normalizeProgramUsageProgram(item.value);
+      if (allowedProgramsLower && !allowedProgramsLower.has(norm.toLowerCase())) return;
       programCounts.set(norm, 0);
     });
 
@@ -380,22 +442,33 @@ const buildAlumniByLevelAndProgram = (alumniRows = []) => {
   });
 
   const unspecifiedKey = 'UNSPECIFIED';
-  levelMap.set(unspecifiedKey, {
-    key: unspecifiedKey,
-    label: 'Other / Unspecified',
-    totalAlumni: 0,
-    programCounts: new Map()
-  });
+  if (!allowedLevelsUpper) {
+    levelMap.set(unspecifiedKey, {
+      key: unspecifiedKey,
+      label: 'Other / Unspecified',
+      totalAlumni: 0,
+      programCounts: new Map()
+    });
+  }
 
   alumniRows.forEach((row) => {
     const normCourse = normalizeProgramUsageProgram(row.course);
+    if (allowedProgramsLower && !allowedProgramsLower.has(normCourse.toLowerCase())) {
+      let rowLvl = row.level ? String(row.level).toUpperCase() : '';
+      if (rowLvl === 'NIGHT_HIGH') rowLvl = 'INTEGRATED_SCHOOL';
+      if (!allowedLevelsUpper || !allowedLevelsUpper.has(rowLvl)) return;
+    }
+
     let levelKey = row.level ? String(row.level).toUpperCase() : unspecifiedKey;
     if (levelKey === 'NIGHT_HIGH') levelKey = 'INTEGRATED_SCHOOL';
 
     if (programToLevelMap.has(normCourse)) {
       levelKey = programToLevelMap.get(normCourse);
     }
-    if (!levelMap.has(levelKey)) levelKey = unspecifiedKey;
+    if (!levelMap.has(levelKey)) {
+      if (allowedLevelsUpper) return;
+      levelKey = unspecifiedKey;
+    }
 
     const targetGroup = levelMap.get(levelKey);
     targetGroup.totalAlumni += 1;
@@ -433,8 +506,11 @@ const buildAlumniPerCourse = (alumniRows = []) => {
     .sort((a, b) => b.value - a.value);
 };
 
-router.get('/admin', async (req, res) => {
+router.get('/admin', teacherAuthMiddleware, async (req, res) => {
   try {
+    const scope = await getRequestStaffScope(req, prisma);
+    const isScoped = Boolean(scope && !scope.isSystemWide);
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
@@ -452,22 +528,27 @@ router.get('/admin', async (req, res) => {
       }
     };
 
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE "job_posting" ADD COLUMN IF NOT EXISTS "target_programs" JSONB NOT NULL DEFAULT \'[]\'::jsonb'
+    ).catch(() => {});
+
     const [
-      totalAlumni,
-      pendingRegistrations,
-      approvedAlumni,
+      allPendingRegs,
       teachers,
       upcomingEvents,
-      openJobs,
-      pendingDeceasedReports,
-      submittedRows,
-      approvedRows,
+      approvedJobRows,
       careerRows,
-      alumniLevelCourseRows
+      rawAlumniRows
     ] = await Promise.all([
-      prisma.alumni.count({ where: alumniDirectoryWhere }),
-      prisma.pending_registration.count({ where: { status: 'PENDING' } }),
-      prisma.user.count({ where: { role: 'ALUMNI', approval_status: 'APPROVED' } }),
+      prisma.pending_registration.findMany({
+        select: {
+          id: true,
+          status: true,
+          level: true,
+          course: true,
+          created_at: true
+        }
+      }),
       prisma.teacher.count(),
       prisma.event.count({
         where: {
@@ -477,30 +558,11 @@ router.get('/admin', async (req, res) => {
           ]
         }
       }),
-      prisma.$queryRawUnsafe(`SELECT COUNT(*)::int AS count FROM job_posting WHERE approval_status = 'APPROVED'`).then((r) => r?.[0]?.count || 0),
-      Promise.resolve(0),
-      prisma.pending_registration.findMany({
-        where: {
-          created_at: {
-            gte: activityStartDate
-          }
-        },
-        select: {
-          created_at: true
-        }
-      }),
-      prisma.user.findMany({
-        where: {
-          role: 'ALUMNI',
-          approval_status: 'APPROVED',
-          created_at: {
-            gte: activityStartDate
-          }
-        },
-        select: {
-          created_at: true
-        }
-      }),
+      prisma.$queryRawUnsafe(`
+        SELECT id, posted_by_alumni_id, department, COALESCE(target_programs, '[]'::jsonb) AS target_programs
+        FROM job_posting
+        WHERE approval_status = 'APPROVED'
+      `).catch(() => []),
       prisma.career_entry.findMany({
         where: {
           alumni: {
@@ -537,40 +599,297 @@ router.get('/admin', async (req, res) => {
         where: alumniDirectoryWhere,
         select: {
           id: true,
+          user_id: true,
           first_name: true,
           last_name: true,
           level: true,
           course: true,
+          batch: true,
+          graduation_year: true,
           current_position: true,
           company: true,
-          profile_image: true
+          profile_image: true,
+          user: {
+            select: {
+              id: true,
+              role: true,
+              approval_status: true,
+              created_at: true
+            }
+          }
         }
       })
     ]);
 
+    const historyByAlumniId = await getEducationHistoryByAlumniIds(
+      prisma,
+      rawAlumniRows.map((r) => r.id)
+    );
+
+    // Filter & project alumni rows according to staff scope (handling multi-program education history!)
+    const scopedAlumniIdSet = new Set();
+    const projectedAlumniRows = [];
+
+    for (const row of rawAlumniRows) {
+      const history = getEducationHistoryWithFallback(row, historyByAlumniId.get(row.id) || []);
+      if (!isScoped) {
+        scopedAlumniIdSet.add(row.id);
+        projectedAlumniRows.push(row);
+        continue;
+      }
+
+      if (!doesAlumniRecordMatchScope(row, history, scope)) {
+        continue;
+      }
+
+      scopedAlumniIdSet.add(row.id);
+
+      // Project the matching program/level/batch from education history when the alumnus holds multiple degrees
+      let effectiveLevel = row.level;
+      let effectiveCourse = row.course;
+      let effectiveBatch = row.batch ?? row.graduation_year ?? null;
+      if (!doesLevelAndProgramMatchScope(row.level, row.course, scope)) {
+        const matchedHist = history.find((h) =>
+          doesLevelAndProgramMatchScope(h.level, h.program || h.course, scope)
+        );
+        if (matchedHist) {
+          effectiveLevel = matchedHist.level || row.level;
+          effectiveCourse = matchedHist.program || matchedHist.course || row.course;
+          effectiveBatch = matchedHist.batch ?? matchedHist.graduationYear ?? effectiveBatch;
+        }
+      }
+
+      projectedAlumniRows.push({
+        ...row,
+        level: effectiveLevel,
+        course: effectiveCourse,
+        batch: effectiveBatch
+      });
+    }
+
+    const scopedPendingRegs = isScoped
+      ? allPendingRegs.filter((r) => doesRegistrationMatchScope(r, scope))
+      : allPendingRegs;
+
+    const pendingRegistrations = scopedPendingRegs.filter((r) => r.status === 'PENDING').length;
+    const submittedRows = scopedPendingRegs.filter(
+      (r) => r.created_at && new Date(r.created_at) >= activityStartDate
+    );
+
+    let approvedAlumni = 0;
+    let approvedRows = [];
+    if (!isScoped) {
+      const [allApprovedCount, allApprovedRecent] = await Promise.all([
+        prisma.user.count({ where: { role: 'ALUMNI', approval_status: 'APPROVED' } }),
+        prisma.user.findMany({
+          where: {
+            role: 'ALUMNI',
+            approval_status: 'APPROVED',
+            created_at: { gte: activityStartDate }
+          },
+          select: { created_at: true }
+        })
+      ]);
+      approvedAlumni = allApprovedCount;
+      approvedRows = allApprovedRecent;
+    } else {
+      for (const r of projectedAlumniRows) {
+        if (r.user && r.user.approval_status === 'APPROVED') {
+          approvedAlumni += 1;
+          if (r.user.created_at && new Date(r.user.created_at) >= activityStartDate) {
+            approvedRows.push({ created_at: r.user.created_at });
+          }
+        }
+      }
+    }
+
+    const scopedCareerRows = isScoped
+      ? careerRows.filter((c) => c.alumni_id && scopedAlumniIdSet.has(c.alumni_id))
+      : careerRows;
+
+    const scopedOpenJobs = isScoped
+      ? approvedJobRows.filter((j) => doesJobMatchScope(j, scope, scopedAlumniIdSet)).length
+      : approvedJobRows.length;
+
+    const buildAlumniByBatch = (rows = []) => {
+      const counts = new Map();
+      rows.forEach((r) => {
+        const rawBatch = r.batch ?? r.graduation_year ?? null;
+        const key = rawBatch !== null && rawBatch !== undefined && String(rawBatch).trim() !== ''
+          ? String(rawBatch).trim()
+          : 'Unspecified';
+        counts.set(key, (counts.get(key) || 0) + 1);
+      });
+      return Array.from(counts.entries())
+        .map(([batch, count]) => ({ batch, count }))
+        .sort((a, b) => {
+          if (a.batch === 'Unspecified') return 1;
+          if (b.batch === 'Unspecified') return -1;
+          return Number(a.batch) - Number(b.batch);
+        });
+    };
+
+    const totalAlumni = projectedAlumniRows.length;
     const monthlyActivity = buildMonthlyActivity(submittedRows, approvedRows);
-    const programUsageInCareer = buildProgramUsageInCareer(careerRows, alumniLevelCourseRows);
-    const alumniByLevelAndProgram = buildAlumniByLevelAndProgram(alumniLevelCourseRows);
-    const alumniPerCourse = buildAlumniPerCourse(alumniLevelCourseRows);
+    const programUsageInCareer = buildProgramUsageInCareer(scopedCareerRows, projectedAlumniRows, scope);
+    const alumniByLevelAndProgram = buildAlumniByLevelAndProgram(projectedAlumniRows, scope);
+    const alumniPerCourse = buildAlumniPerCourse(projectedAlumniRows);
+    const alumniByBatch = buildAlumniByBatch(projectedAlumniRows);
     const activeMembers = getLimiterStatus().activeAlumniUsers;
 
     res.json({
+      staffScope: scope,
       totalAlumni,
       pendingRegistrations,
       approvedAlumni,
-      teachers,
+      teachers: isScoped ? 1 : teachers,
       activeMembers,
       upcomingEvents,
-      openJobs,
-      pendingDeceasedReports,
+      openJobs: scopedOpenJobs,
+      pendingDeceasedReports: 0,
       monthlyActivity,
       programUsageInCareer,
       alumniByLevelAndProgram,
-      alumniPerCourse
+      alumniPerCourse,
+      alumniByBatch
     });
   } catch (error) {
     console.error('Error loading admin stats:', error);
     res.status(500).json({ error: 'Failed to load admin stats' });
+  }
+});
+
+// Department / Program Scoped Graduate & Employability Report Endpoint
+router.get('/admin/report', teacherAuthMiddleware, async (req, res) => {
+  try {
+    const scope = await getRequestStaffScope(req, prisma);
+    const isScoped = Boolean(scope && !scope.isSystemWide);
+    const filterLevel = req.query.level ? String(req.query.level).trim().toUpperCase() : '';
+    const filterProgram = req.query.program ? normalizeProgramUsageProgram(req.query.program).toLowerCase() : '';
+    const filterBatch = req.query.batch ? String(req.query.batch).trim() : '';
+
+    const alumniDirectoryWhere = {
+      NOT: {
+        OR: [
+          { email: { endsWith: '@lccbonline.com' } },
+          { user: { is: { email: { endsWith: '@lccbonline.com' } } } }
+        ]
+      }
+    };
+
+    const [alumniRows, careerRows] = await Promise.all([
+      prisma.alumni.findMany({
+        where: alumniDirectoryWhere,
+        orderBy: [{ batch: 'desc' }, { last_name: 'asc' }, { first_name: 'asc' }],
+        select: {
+          id: true,
+          student_id: true,
+          first_name: true,
+          middle_name: true,
+          last_name: true,
+          email: true,
+          contact_number: true,
+          level: true,
+          course: true,
+          batch: true,
+          graduation_year: true,
+          current_position: true,
+          company: true,
+          location: true,
+          status: true,
+          user: {
+            select: {
+              email: true,
+              approval_status: true
+            }
+          }
+        }
+      }),
+      prisma.career_entry.findMany({
+        orderBy: [{ is_current: 'desc' }, { start_date: 'desc' }, { id: 'desc' }],
+        select: {
+          alumni_id: true,
+          job_title: true,
+          company: true,
+          program_alignment: true
+        }
+      })
+    ]);
+
+    const latestCareerMap = new Map();
+    for (const c of careerRows) {
+      if (c.alumni_id && !latestCareerMap.has(c.alumni_id)) {
+        latestCareerMap.set(c.alumni_id, c);
+      }
+    }
+
+    const historyByAlumniId = await getEducationHistoryByAlumniIds(
+      prisma,
+      alumniRows.map((r) => r.id)
+    );
+
+    const reportRows = [];
+    for (const row of alumniRows) {
+      const history = getEducationHistoryWithFallback(row, historyByAlumniId.get(row.id) || []);
+      if (isScoped && !doesAlumniRecordMatchScope(row, history, scope)) {
+        continue;
+      }
+
+      let effectiveLevel = row.level || '';
+      let effectiveProgram = normalizeProgramUsageProgram(row.course);
+      let effectiveBatch = row.batch ?? row.graduation_year ?? '';
+
+      if (isScoped && !doesLevelAndProgramMatchScope(row.level, row.course, scope)) {
+        const matchedHist = history.find((h) =>
+          doesLevelAndProgramMatchScope(h.level, h.program || h.course, scope)
+        );
+        if (matchedHist) {
+          effectiveLevel = matchedHist.level || effectiveLevel;
+          effectiveProgram = normalizeProgramUsageProgram(matchedHist.program || matchedHist.course || row.course);
+          effectiveBatch = matchedHist.batch ?? matchedHist.graduationYear ?? effectiveBatch;
+        }
+      }
+
+      if (filterLevel && String(effectiveLevel).toUpperCase() !== filterLevel) continue;
+      if (filterProgram && effectiveProgram.toLowerCase() !== filterProgram) continue;
+      if (filterBatch && String(effectiveBatch) !== filterBatch) continue;
+
+      const latestCareer = latestCareerMap.get(row.id);
+      const alignmentRaw = String(latestCareer?.program_alignment || '').toUpperCase();
+      const careerAlignment =
+        alignmentRaw === 'ALIGNED'
+          ? 'Related to Program'
+          : alignmentRaw === 'NOT_ALIGNED'
+            ? 'Not Related'
+            : 'Not Specified';
+
+      reportRows.push({
+        id: row.id,
+        studentId: row.student_id || '',
+        fullName: [row.first_name, row.middle_name, row.last_name].filter(Boolean).join(' ').trim(),
+        email: row.email || row.user?.email || '',
+        contactNumber: row.contact_number || '',
+        level: effectiveLevel,
+        program: effectiveProgram,
+        batch: effectiveBatch,
+        graduationYear: row.graduation_year ?? effectiveBatch ?? '',
+        currentPosition: latestCareer?.job_title || row.current_position || '',
+        company: latestCareer?.company || row.company || '',
+        location: row.location || '',
+        accountStatus: row.user?.approval_status || 'UNREGISTERED',
+        careerAlignment
+      });
+    }
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      staffScope: scope,
+      totalRecords: reportRows.length,
+      rows: reportRows
+    });
+  } catch (error) {
+    console.error('Error generating admin report:', error);
+    res.status(500).json({ error: 'Failed to generate admin report' });
   }
 });
 
