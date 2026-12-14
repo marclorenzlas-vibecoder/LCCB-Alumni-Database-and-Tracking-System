@@ -236,8 +236,23 @@ const passwordChangeLimiter = rateLimit({
   message: { error: 'Too many password change attempts. Please try again after 15 minutes.' }
 });
 
+const optionalRegisterUpload = (req, res, next) => {
+  if (req.is('multipart/form-data')) {
+    return upload.single('profileImage')(req, res, (err) => {
+      if (err) {
+        const isSize = err.code === 'LIMIT_FILE_SIZE';
+        return res.status(400).json({
+          error: isSize ? 'Profile image is too large. Max size is 15MB.' : (err.message || 'Invalid profile image upload')
+        });
+      }
+      return next();
+    });
+  }
+  return next();
+};
+
 // Register route (Alumni/Students only - Gmail)
-router.post('/register', registerLimiter, async (req, res) => {
+router.post('/register', registerLimiter, optionalRegisterUpload, async (req, res) => {
   try {
     const { 
       username, email, password, level, course, batch, graduationYear,
@@ -247,7 +262,8 @@ router.post('/register', registerLimiter, async (req, res) => {
     } = req.body;
     
     console.log('📥 Registration request received:', {
-      username, email, firstName, lastName, studentId, contactNumber, level, course, batch, graduationYear
+      username, email, firstName, lastName, studentId, contactNumber, level, course, batch, graduationYear,
+      hasProfileImage: Boolean(req.file)
     });
     
     if (!username || !email || !password) {
@@ -263,14 +279,29 @@ router.post('/register', registerLimiter, async (req, res) => {
     if (emailDomain !== 'gmail.com') {
       return res.status(400).json({ error: 'Alumni registration is only available for Gmail accounts. Contact admin for teacher accounts.' });
     }
+
+    let parsedVisibility = profile_visibility;
+    if (typeof profile_visibility === 'string' && profile_visibility.trim()) {
+      try {
+        parsedVisibility = JSON.parse(profile_visibility);
+      } catch {
+        parsedVisibility = undefined;
+      }
+    }
+
+    let profileImageUrl = null;
+    if (req.file) {
+      profileImageUrl = await uploadToSupabase(req.file, 'profiles');
+    }
     
     const result = await registerUser({ 
       username, email, password, level, course, batch, graduationYear,
       firstName, lastName, studentId, contactNumber,
+      profileImage: profileImageUrl,
       consent_core: consent_core ?? consentCore,
       consent_timestamp: consent_timestamp ?? consentTimestamp,
       privacy_notice_version: privacy_notice_version ?? privacyNoticeVersion,
-      profile_visibility
+      profile_visibility: parsedVisibility
     });
     
     console.log('✅ Registration successful, pending approval');
@@ -583,6 +614,50 @@ router.get('/verify-student-id/:studentId', async (req, res) => {
   } catch (error) {
     console.error('❌ Error verifying School ID:', error);
     res.status(500).json({ error: 'Failed to verify School ID' });
+  }
+});
+
+// Get batchmate vouch requests for the authenticated verified alumnus (same Program + Batch, no School ID)
+router.get('/vouch-requests', authMiddleware, async (req, res) => {
+  try {
+    const { getVouchRequestsForUser } = require('../services/registrationVouchService');
+    const requests = await getVouchRequestsForUser(req.user.id);
+    res.json(requests);
+  } catch (error) {
+    console.error('Error fetching vouch requests:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to fetch batchmate vouch requests' });
+  }
+});
+
+// Get a single batchmate vouch request by pending registration ID (for notification popup)
+router.get('/vouch-requests/:pendingId', authMiddleware, async (req, res) => {
+  try {
+    const pendingId = parseInt(req.params.pendingId, 10);
+    if (!Number.isInteger(pendingId) || pendingId <= 0) {
+      return res.status(400).json({ error: 'Invalid pending registration ID' });
+    }
+    const { getVouchRequestByIdForUser } = require('../services/registrationVouchService');
+    const request = await getVouchRequestByIdForUser(req.user.id, pendingId);
+    res.json(request);
+  } catch (error) {
+    console.error('Error fetching single vouch request:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to fetch batchmate verification request' });
+  }
+});
+
+// Submit or update a batchmate vouch decision ('VOUCHED' or 'DECLINED')
+router.post('/vouch-requests/:pendingId', authMiddleware, async (req, res) => {
+  try {
+    const pendingId = parseInt(req.params.pendingId, 10);
+    if (!Number.isInteger(pendingId) || pendingId <= 0) {
+      return res.status(400).json({ error: 'Invalid pending registration ID' });
+    }
+    const { submitVouchDecision } = require('../services/registrationVouchService');
+    const result = await submitVouchDecision(req.user.id, pendingId, req.body?.decision);
+    res.json(result);
+  } catch (error) {
+    console.error('Error submitting vouch decision:', error);
+    res.status(error.status || 500).json({ error: error.message || 'Failed to submit vouch decision' });
   }
 });
 

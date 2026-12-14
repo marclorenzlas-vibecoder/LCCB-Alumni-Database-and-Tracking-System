@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import loginBackground from '../assets/loginbackground2.png';
 import { useNavigate } from 'react-router-dom';
 import { authService } from '../services/authService';
@@ -30,6 +30,48 @@ const Register = () => {
   const [showConsentModal, setShowConsentModal] = useState(false);
   const [isConsentChecked, setIsConsentChecked] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
+  const [profileImage, setProfileImage] = useState(null);
+  const [profilePreviewUrl, setProfilePreviewUrl] = useState('');
+  const profileInputRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (profilePreviewUrl) {
+        URL.revokeObjectURL(profilePreviewUrl);
+      }
+    };
+  }, [profilePreviewUrl]);
+
+  const handleProfileImageChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!/^image\/(jpeg|jpg|png|gif|webp)$/i.test(file.type)) {
+      toast.error('Please choose a JPG, PNG, GIF, or WebP image.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error('Profile picture must be 15MB or smaller.');
+      e.target.value = '';
+      return;
+    }
+    if (profilePreviewUrl) {
+      URL.revokeObjectURL(profilePreviewUrl);
+    }
+    setProfileImage(file);
+    setProfilePreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleRemoveProfileImage = () => {
+    if (profilePreviewUrl) {
+      URL.revokeObjectURL(profilePreviewUrl);
+    }
+    setProfileImage(null);
+    setProfilePreviewUrl('');
+    if (profileInputRef.current) {
+      profileInputRef.current.value = '';
+    }
+  };
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -152,6 +194,7 @@ const Register = () => {
       // Submit registration
       const response = await authService.register({
         ...formData,
+        profileImage,
         consent_core: true,
         consent_timestamp: new Date().toISOString(),
         privacy_notice_version: PRIVACY_NOTICE_VERSION,
@@ -175,6 +218,7 @@ const Register = () => {
       
       // Clear form
       setFormData({ username: '', email: '', password: '', firstName: '', lastName: '', studentId: '', contactNumber: '', level: '', course: '', batch: '', graduationYear: '' });
+      handleRemoveProfileImage();
       
       // Redirect to login page after 4 seconds
       setTimeout(() => {
@@ -224,6 +268,59 @@ const Register = () => {
           </p>
         </div>
         <form onSubmit={handleSubmit} className="space-y-3">
+          {/* Optional Profile Picture */}
+          <div className="flex items-center gap-4 rounded-xl border border-gray-200 bg-gray-50/70 p-3">
+            <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-full border-2 border-white bg-blue-100 shadow-sm flex items-center justify-center">
+              {profilePreviewUrl ? (
+                <img
+                  src={profilePreviewUrl}
+                  alt="Profile preview"
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <svg className="h-6 w-6 text-blue-600/80" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                </svg>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-gray-800">
+                Profile Picture <span className="font-normal text-gray-500">(Optional)</span>
+              </p>
+              <p className="text-[11px] text-gray-500 mt-0.5">
+                Helps batchmates and admins recognize you faster.
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  ref={profileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/gif,image/webp"
+                  onChange={handleProfileImageChange}
+                  className="hidden"
+                  id="registerProfileImage"
+                />
+                <label
+                  htmlFor="registerProfileImage"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-800 shadow-2xs transition hover:bg-blue-50"
+                >
+                  <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                  </svg>
+                  {profileImage ? 'Change Photo' : 'Upload Photo'}
+                </label>
+                {profileImage && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveProfileImage}
+                    className="inline-flex items-center rounded-lg px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 transition"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Name Fields */}
           <div className="grid grid-cols-2 gap-3">
             <div>

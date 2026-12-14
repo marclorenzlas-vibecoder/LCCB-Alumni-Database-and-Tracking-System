@@ -88,6 +88,7 @@ const AdminDashboard = ({ pendingOnly = false }) => {
     return ['registrations', 'achievements', 'employment'].includes(tab) ? tab : 'registrations';
   });
   const [previewPost, setPreviewPost] = useState(null);
+  const [vouchDetailsUser, setVouchDetailsUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [statsLoading, setStatsLoading] = useState(true);
   const [adminStats, setAdminStats] = useState(null);
@@ -149,8 +150,11 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
   useEffect(() => {
     if (pendingOnly) {
+      const refreshRegistrations = () => fetchPendingUsers();
       const refreshAchievements = () => fetchPendingAchievements();
       const refreshJobs = () => fetchPendingJobs();
+      const unsubVouch = realtimeClient.subscribe('vouch.updated', refreshRegistrations);
+      const unsubRegPending = realtimeClient.subscribe('registration.pending', refreshRegistrations);
       const unsubAchPending = realtimeClient.subscribe('achievement.pending', refreshAchievements);
       const unsubAchCreated = realtimeClient.subscribe('achievement.created', refreshAchievements);
       const unsubAchUpdated = realtimeClient.subscribe('achievement.updated', refreshAchievements);
@@ -161,6 +165,8 @@ const AdminDashboard = ({ pendingOnly = false }) => {
       const unsubJobDeleted = realtimeClient.subscribe('job.deleted', refreshJobs);
 
       return () => {
+        try { unsubVouch(); } catch {}
+        try { unsubRegPending(); } catch {}
         try { unsubAchPending(); } catch {}
         try { unsubAchCreated(); } catch {}
         try { unsubAchUpdated(); } catch {}
@@ -496,10 +502,25 @@ const AdminDashboard = ({ pendingOnly = false }) => {
 
   const promptApproval = (user) => {
     const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'this user';
+    const vouchers = Array.isArray(user.vouchers) ? user.vouchers : [];
+    const vouchCount = Number(user.vouch_count || 0);
+    const requiredVouches = Number(user.required_vouches || 3);
+    const needsBatch = user.needs_batch_approval ?? !user.student_id;
+
+    let extraNote = '';
+    if (needsBatch) {
+      if (vouchCount >= requiredVouches) {
+        const names = vouchers.map((v) => v.name).join(', ');
+        extraNote = ` Batch verified (${vouchCount}/${requiredVouches}) by: ${names}.`;
+      } else {
+        extraNote = ` Note: No School ID provided and only ${vouchCount}/${requiredVouches} batchmate${vouchCount === 1 ? '' : 's'} have approved so far.`;
+      }
+    }
+
     setConfirmModal({
       isOpen: true,
       title: 'Approve Registration',
-      message: `Are you sure you want to approve the registration for ${fullName}${user.email ? ` (${user.email})` : ''}? This will activate their alumni account.`,
+      message: `Are you sure you want to approve the registration for ${fullName}${user.email ? ` (${user.email})` : ''}? This will activate their alumni account.${extraNote}`,
       confirmText: 'Approve',
       confirmLoadingText: 'Approving...',
       type: 'success',
@@ -1611,51 +1632,52 @@ const AdminDashboard = ({ pendingOnly = false }) => {
           </div>
 
           {pendingTab === 'registrations' && (
-          <div className="overflow-x-auto scrollbar-hide">
-            <table className="min-w-full divide-y divide-gray-300">
+          <div className="overflow-x-auto">
+            <table className="w-full divide-y divide-gray-200">
               <thead className="bg-gray-50">
                 <tr>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Name</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">School ID</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Email</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Contact</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Level/Course</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Batch/Grad Year</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Date Submitted</th>
-                  <th className="px-4 py-3 text-right text-xs font-semibold text-gray-700 uppercase tracking-wider">Actions</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Name</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">School ID</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Contact</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Level / Program</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Batch</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Submitted</th>
+                  <th className="px-3 py-3 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Batch Approval</th>
+                  <th className="px-3 py-3 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200 bg-white">
                 {loading ? (
                   Array.from({ length: 5 }).map((_, index) => (
                     <tr key={`pending-skel-${index}`} className="animate-pulse">
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-32 bg-slate-200 rounded"></div>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-28 bg-slate-200 rounded"></div>
                       </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-20 bg-slate-200 rounded font-mono"></div>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-16 bg-slate-200 rounded font-mono"></div>
                       </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-36 bg-slate-200 rounded"></div>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-32 bg-slate-200 rounded mb-1.5"></div>
+                        <div className="h-3 w-24 bg-slate-200 rounded"></div>
                       </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-24 bg-slate-200 rounded"></div>
-                      </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-24 bg-slate-200 rounded mb-1.5"></div>
-                        <div className="h-3 w-16 bg-slate-200 rounded"></div>
-                      </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
+                      <td className="px-3 py-3.5 whitespace-nowrap">
                         <div className="h-4 w-20 bg-slate-200 rounded mb-1.5"></div>
-                        <div className="h-3 w-16 bg-slate-200 rounded"></div>
+                        <div className="h-3 w-28 bg-slate-200 rounded"></div>
                       </td>
-                      <td className="px-4 py-4 whitespace-nowrap">
-                        <div className="h-4 w-20 bg-slate-200 rounded"></div>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-16 bg-slate-200 rounded mb-1.5"></div>
+                        <div className="h-3 w-14 bg-slate-200 rounded"></div>
                       </td>
-                      <td className="px-4 py-4 whitespace-nowrap text-right">
-                        <div className="flex flex-col gap-2">
-                          <div className="h-7 w-20 bg-slate-200 rounded-lg ml-auto"></div>
-                          <div className="h-7 w-20 bg-slate-200 rounded-lg ml-auto"></div>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-16 bg-slate-200 rounded"></div>
+                      </td>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="h-6 w-20 bg-slate-200 rounded-full"></div>
+                      </td>
+                      <td className="px-3 py-3.5 whitespace-nowrap text-right">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="h-7 w-18 bg-slate-200 rounded-lg ml-auto"></div>
+                          <div className="h-7 w-18 bg-slate-200 rounded-lg ml-auto"></div>
                         </div>
                       </td>
                     </tr>
@@ -1669,44 +1691,134 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                 ) : (
                   pendingUsers.map((user) => {
                     const isVerified = verificationStatus[user.id]?.verified === true;
+                    const needsBatchApproval = user.needs_batch_approval ?? !user.student_id;
+                    const vouchCount = Number(user.vouch_count || 0);
+                    const declineCount = Number(user.decline_count || 0);
+                    const requiredVouches = Number(user.required_vouches || 3);
+                    const isBatchVerified = Boolean(user.is_batch_verified || vouchCount >= requiredVouches);
+                    const vouchers = Array.isArray(user.vouchers) ? user.vouchers : [];
+                    const fullName = `${user.first_name || ''} ${user.last_name || ''}`.trim() || user.username || 'Alumni';
 
                     return (
                       <tr key={user.id} className="hover:bg-gray-50 transition-all duration-150">
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm font-medium text-gray-900">{user.first_name} {user.last_name}</div>
+                        <td className="px-3 py-3.5">
+                          <div className="flex items-center gap-2.5 min-w-[140px] max-w-[190px]">
+                            {user.profile_image && (
+                              <img
+                                src={user.profile_image.startsWith('http') ? user.profile_image : getImageUrl(user.profile_image)}
+                                alt={fullName}
+                                className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-slate-200 bg-slate-100"
+                              />
+                            )}
+                            <div className="text-sm font-medium text-gray-900 truncate" title={fullName}>
+                              {fullName}
+                            </div>
+                          </div>
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm font-mono text-gray-900">{user.student_id || 'N/A'}</div>
+                        <td className="px-3 py-3.5 whitespace-nowrap">
+                          <div className="text-xs font-mono text-gray-900">{user.student_id || 'N/A'}</div>
                           {isVerified && (
-                            <span className="mt-1 inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.18em] bg-emerald-100 text-emerald-700">
+                            <span className="mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider bg-emerald-100 text-emerald-700">
                               Verified
                             </span>
                           )}
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm text-gray-600">{user.email}</div>
+                        <td className="px-3 py-3.5">
+                          <div className="text-xs font-medium text-gray-800 truncate max-w-[175px]" title={user.email}>
+                            {user.email}
+                          </div>
+                          <div className="text-xs text-gray-500 mt-0.5 whitespace-nowrap">
+                            {user.contact_number || 'N/A'}
+                          </div>
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm text-gray-600">{user.contact_number || 'N/A'}</div>
+                        <td className="px-3 py-3.5">
+                          <div className="text-xs font-semibold text-gray-900 whitespace-nowrap">{formatLevel(user.level)}</div>
+                          <div className="text-xs text-gray-500 truncate max-w-[175px] mt-0.5" title={user.course || 'N/A'}>
+                            {user.course || 'N/A'}
+                          </div>
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm text-gray-900">{formatLevel(user.level)}</div>
-                          <div className="text-xs text-gray-500">{user.course || 'N/A'}</div>
+                        <td className="px-3 py-3.5 whitespace-nowrap">
+                          <div className="text-xs font-semibold text-gray-900">{user.batch ? `Batch ${user.batch}` : 'N/A'}</div>
+                          {user.graduation_year && (
+                            <div className="text-[11px] text-gray-500 mt-0.5">Grad: {user.graduation_year}</div>
+                          )}
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap">
-                          <div className="text-sm text-gray-900">{user.batch && `Batch ${user.batch}`}</div>
-                          <div className="text-xs text-gray-500">{user.graduation_year && `Grad: ${user.graduation_year}`}</div>
+                        <td className="px-3 py-3.5 whitespace-nowrap text-xs text-gray-600">
+                          {new Date(user.created_at).toLocaleDateString()}
                         </td>
-                        <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-600">{new Date(user.created_at).toLocaleDateString()}</td>
-                        <td className="px-4 py-4 whitespace-nowrap text-right text-sm font-medium">
-                          <div className="flex flex-col gap-2">
+                        <td className="px-3 py-3.5 align-top">
+                          {!needsBatchApproval ? (
+                            <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                              ID Provided
+                            </span>
+                          ) : (
+                            <div className="flex flex-col items-start gap-1 min-w-[130px] max-w-[165px]">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setVouchDetailsUser(user);
+                                }}
+                                title="Click to view batchmates who approved"
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold transition hover:opacity-90 whitespace-nowrap ${
+                                  isBatchVerified
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                    : vouchCount > 0
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                }`}
+                              >
+                                <span>{vouchCount} / {requiredVouches}</span>
+                                <span>{isBatchVerified ? 'Verified ✓' : 'Approved'}</span>
+                              </button>
+                              {vouchers.length > 0 ? (
+                                <div className="space-y-0.5 text-[11px] text-slate-600 w-full">
+                                  {vouchers.slice(0, 3).map((v) => (
+                                    <div key={v.alumni_id} className="flex items-center gap-1 truncate" title={v.name}>
+                                      <span className="text-emerald-600 font-bold shrink-0">✓</span>
+                                      <span className="truncate font-medium text-slate-700">{v.name}</span>
+                                    </div>
+                                  ))}
+                                  {vouchers.length > 3 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setVouchDetailsUser(user);
+                                      }}
+                                      className="text-[11px] font-semibold text-blue-600 hover:underline"
+                                    >
+                                      +{vouchers.length - 3} more
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">Waiting for batchmates</span>
+                              )}
+                              {declineCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setVouchDetailsUser(user);
+                                  }}
+                                  className="text-[11px] font-semibold text-rose-600 hover:underline"
+                                >
+                                  {declineCount} flagged
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap text-right text-sm font-medium">
+                          <div className="flex flex-col gap-1.5 items-end">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 promptApproval(user);
                               }}
-                              className="w-full inline-flex items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700"
+                              className="w-20 inline-flex items-center justify-center rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700"
                             >
                               Approve
                             </button>
@@ -1716,7 +1828,7 @@ const AdminDashboard = ({ pendingOnly = false }) => {
                                 e.stopPropagation();
                                 promptRejection(user);
                               }}
-                              className="w-full inline-flex items-center justify-center rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-red-700"
+                              className="w-20 inline-flex items-center justify-center rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700"
                             >
                               Reject
                             </button>
@@ -2236,6 +2348,95 @@ const AdminDashboard = ({ pendingOnly = false }) => {
               <button
                 type="button"
                 onClick={() => setPreviewPost(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {vouchDetailsUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4"
+          onClick={() => setVouchDetailsUser(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-5 py-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Batch Approval Details</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {[vouchDetailsUser.first_name, vouchDetailsUser.last_name].filter(Boolean).join(' ') || vouchDetailsUser.email}
+                  {vouchDetailsUser.course ? ` · ${vouchDetailsUser.course}` : ''}
+                  {vouchDetailsUser.batch ? ` · Batch ${vouchDetailsUser.batch}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVouchDetailsUser(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className="p-5 space-y-4 max-h-[65vh] overflow-y-auto">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                    Confirmed Batchmates ({(vouchDetailsUser.vouchers || []).length} / {vouchDetailsUser.required_vouches || 3})
+                  </h4>
+                </div>
+                {(vouchDetailsUser.vouchers || []).length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-3 text-xs text-slate-500 text-center">
+                    No batchmates have confirmed this registrant yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {(vouchDetailsUser.vouchers || []).map((v) => (
+                      <div key={v.alumni_id} className="flex items-center justify-between rounded-xl border border-emerald-100 bg-emerald-50/50 px-3 py-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-slate-900">{v.name}</p>
+                          <p className="truncate text-xs text-slate-500">
+                            {[v.course, v.batch ? `Batch ${v.batch}` : null].filter(Boolean).join(' · ')}
+                          </p>
+                        </div>
+                        <span className="shrink-0 text-[11px] font-semibold text-emerald-700">
+                          {v.created_at ? new Date(v.created_at).toLocaleDateString() : 'Confirmed ✓'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {(vouchDetailsUser.decliners || []).length > 0 && (
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-rose-700 mb-2">
+                    Marked Not Recognized ({vouchDetailsUser.decliners.length})
+                  </h4>
+                  <div className="space-y-2">
+                    {vouchDetailsUser.decliners.map((d) => (
+                      <div key={d.alumni_id} className="flex items-center justify-between rounded-xl border border-rose-100 bg-rose-50/50 px-3 py-2">
+                        <span className="truncate text-sm font-medium text-slate-800">{d.name}</span>
+                        <span className="shrink-0 text-[11px] text-rose-600">
+                          {d.created_at ? new Date(d.created_at).toLocaleDateString() : 'Flagged'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end border-t border-slate-100 bg-slate-50 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setVouchDetailsUser(null)}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
               >
                 Close

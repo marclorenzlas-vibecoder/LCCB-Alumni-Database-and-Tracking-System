@@ -53,29 +53,54 @@ export const authService = {
         lastName,
         studentId,
         contactNumber,
+        profileImage,
         consent_core,
         consent_timestamp,
         privacy_notice_version,
         profile_visibility
       } = userData;
       const normalizedEmail = normalizeEmail(email);
-      const response = await axiosInstance.post('/register', { 
-        username, 
-        email: normalizedEmail, 
-        password, 
-        level, 
-        course, 
-        batch, 
-        graduationYear,
-        firstName,
-        lastName,
-        studentId,
-        contactNumber,
-        consent_core,
-        consent_timestamp,
-        privacy_notice_version,
-        profile_visibility
-      });
+      let response;
+      if (profileImage instanceof File) {
+        const fd = new FormData();
+        fd.append('username', username || '');
+        fd.append('email', normalizedEmail || '');
+        fd.append('password', password || '');
+        if (level) fd.append('level', level);
+        if (course) fd.append('course', course);
+        if (batch) fd.append('batch', String(batch));
+        if (graduationYear) fd.append('graduationYear', String(graduationYear));
+        if (firstName) fd.append('firstName', firstName);
+        if (lastName) fd.append('lastName', lastName);
+        if (studentId) fd.append('studentId', studentId);
+        if (contactNumber) fd.append('contactNumber', contactNumber);
+        fd.append('consent_core', consent_core ? 'true' : 'false');
+        if (consent_timestamp) fd.append('consent_timestamp', consent_timestamp);
+        if (privacy_notice_version) fd.append('privacy_notice_version', privacy_notice_version);
+        if (profile_visibility) fd.append('profile_visibility', JSON.stringify(profile_visibility));
+        fd.append('profileImage', profileImage);
+        response = await axiosInstance.post('/register', fd, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        });
+      } else {
+        response = await axiosInstance.post('/register', {
+          username,
+          email: normalizedEmail,
+          password,
+          level,
+          course,
+          batch,
+          graduationYear,
+          firstName,
+          lastName,
+          studentId,
+          contactNumber,
+          consent_core,
+          consent_timestamp,
+          privacy_notice_version,
+          profile_visibility
+        });
+      }
       console.log('Registration response:', response.data);
       return response.data;
     } catch (error) {

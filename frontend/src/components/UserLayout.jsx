@@ -6,9 +6,14 @@ import Navbar from "./Navbar";
 import ConfirmModal from "./ConfirmModal";
 import AuthStatusOverlay from "./AuthStatusOverlay";
 import { authService } from "../services/authService";
-import { IMAGE_BASE_URL } from "../config/apiBaseUrl";
+import { API_BASE_URL, IMAGE_BASE_URL } from "../config/apiBaseUrl";
 import { realtimeClient } from "../services/realtimeClient";
 import { toast } from "react-toastify";
+import {
+  countUnseenNotifications,
+  markNotificationsSeenNow,
+  subscribeToNotificationsSeen,
+} from "../utils/notificationSeen";
 
 const topNavItems = [
   {
@@ -207,6 +212,8 @@ const UserLayout = ({ children }) => {
   const [isLargeScreen, setIsLargeScreen] = useState(
     typeof window !== "undefined" ? window.innerWidth >= 1024 : false,
   );
+  const [sidebarNotifications, setSidebarNotifications] = useState([]);
+  const [seenTick, setSeenTick] = useState(0);
 
   const userRole = (authService.getRole() || "").toUpperCase();
   const isAdminSide = userRole === "TEACHER" || userRole === "ADMIN";
@@ -275,6 +282,63 @@ const UserLayout = ({ children }) => {
       try { unsubJob(); } catch {}
     };
   }, [isAdminSide]);
+
+  useEffect(() => {
+    if (!isAdminSide) return undefined;
+
+    let active = true;
+    const fetchSidebarNotifications = async () => {
+      try {
+        const token = localStorage.getItem("token");
+        if (!token) return;
+        const res = await fetch(`${API_BASE_URL}/notifications`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active && Array.isArray(data)) {
+          setSidebarNotifications(data);
+          if (window.location.pathname === "/notifications") {
+            markNotificationsSeenNow(authService.getCurrentUser(), data);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+
+    fetchSidebarNotifications();
+    const poll = setInterval(fetchSidebarNotifications, 20000);
+    const unsubCreated = realtimeClient.subscribe("notification.created", fetchSidebarNotifications);
+    const unsubReg = realtimeClient.subscribe("registration.pending", fetchSidebarNotifications);
+    const unsubVouch = realtimeClient.subscribe("vouch.updated", fetchSidebarNotifications);
+    const unsubAch = realtimeClient.subscribe("achievement.pending", fetchSidebarNotifications);
+    const unsubJob = realtimeClient.subscribe("job.pending", fetchSidebarNotifications);
+    const unsubSeen = subscribeToNotificationsSeen(() => setSeenTick((t) => t + 1));
+
+    return () => {
+      active = false;
+      clearInterval(poll);
+      try { unsubCreated(); } catch {}
+      try { unsubReg(); } catch {}
+      try { unsubVouch(); } catch {}
+      try { unsubAch(); } catch {}
+      try { unsubJob(); } catch {}
+      try { unsubSeen(); } catch {}
+    };
+  }, [isAdminSide]);
+
+  useEffect(() => {
+    if (isAdminSide && location.pathname === "/notifications") {
+      markNotificationsSeenNow(user, sidebarNotifications);
+      setSeenTick((t) => t + 1);
+    }
+  }, [isAdminSide, location.pathname, sidebarNotifications.length]);
+
+  const unseenNotificationCount =
+    !isAdminSide || location.pathname === "/notifications"
+      ? 0
+      : (seenTick >= 0 ? countUnseenNotifications(sidebarNotifications, user) : 0);
 
   useEffect(() => {
     if (prevScrollRef.current != null) {
@@ -363,25 +427,42 @@ const UserLayout = ({ children }) => {
 
   const renderNavButton = (item) => {
     const isActive = isItemActive(location.pathname, item.path);
+    const isNotifItem = item.path === "/notifications";
+    const showBadge = isNotifItem && unseenNotificationCount > 0;
+    const badgeLabel = unseenNotificationCount > 9 ? "9+" : String(unseenNotificationCount);
     return (
       <button
         key={item.path}
         type="button"
-        title={isDesktopCollapsed ? item.label : undefined}
+        title={isDesktopCollapsed ? (showBadge ? `${item.label} (${unseenNotificationCount} new)` : item.label) : undefined}
         onClick={(e) => {
           e.preventDefault();
+          if (isNotifItem) {
+            markNotificationsSeenNow(user, sidebarNotifications);
+            setSeenTick((t) => t + 1);
+          }
           navigatePreservingScroll(item.path);
         }}
         className={`app-sidebar-nav-btn app-sidebar-row rounded-lg text-sm font-medium ${
           isActive ? "is-active" : "text-blue-100/90"
         }`}
       >
-        <span className="app-sidebar-track">
+        <span className="app-sidebar-track relative">
           <SidebarIcon d={item.icon} className="h-5 w-5" />
+          {showBadge && isDesktopCollapsed && (
+            <span className="absolute -top-0.5 right-0.5 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold leading-none text-white shadow ring-2 ring-[#0c1e4a]">
+              {badgeLabel}
+            </span>
+          )}
         </span>
         <span className="app-sidebar-label app-sidebar-fade truncate">
           {item.label}
         </span>
+        {showBadge && !isDesktopCollapsed && (
+          <span className="ml-auto mr-1 inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-[11px] font-bold leading-none text-white shadow-sm">
+            {badgeLabel}
+          </span>
+        )}
       </button>
     );
   };

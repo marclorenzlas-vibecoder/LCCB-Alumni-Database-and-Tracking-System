@@ -2,6 +2,10 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const prisma = require('../config/prisma');
 const { broadcastUpdate } = require('./realtimeService');
+const {
+  attachVouchSummariesToPendingRegistrations,
+  notifyBatchmatesOfNewRegistration
+} = require('./registrationVouchService');
 
 
 
@@ -174,6 +178,7 @@ async function registerUser(userData) {
         course: course || null,
         batch: batch ? parseInt(batch) : null,
         graduation_year: graduationYear ? parseInt(graduationYear) : null,
+        profile_image: userData.profileImage || userData.profile_image || null,
         consent_core: !!consent.consentCore,
         consent_timestamp: consent.consentTimestamp,
         privacy_notice_version: consent.privacyNoticeVersion,
@@ -263,8 +268,17 @@ async function registerUser(userData) {
       console.log(`📢 Creating notifications for ${adminUsers.length} admin/faculty users`);
 
       // Standardized notification metadata per specification
+      const registrantFullName = [pendingRegistration.first_name, pendingRegistration.last_name]
+        .filter(Boolean)
+        .join(' ')
+        .trim() || pendingRegistration.username || 'A new alumni';
+      const scopeInfo = [pendingRegistration.course || null, pendingRegistration.batch ? `Batch ${pendingRegistration.batch}` : null]
+        .filter(Boolean)
+        .join(' · ');
       const notifTitle = 'New Account Registration';
-      const notifMessage = 'A new alumni has registered and needs your approval.';
+      const notifMessage = scopeInfo
+        ? `${registrantFullName} (${scopeInfo}) registered and needs your approval.`
+        : `${registrantFullName} registered and needs your approval.`;
       const notifLink = '/pending-approval';
 
       // Create a notification record for each admin/faculty coordinator
@@ -276,6 +290,8 @@ async function registerUser(userData) {
             title: notifTitle,
             message: notifMessage,
             link: notifLink,
+            sender_name: registrantFullName,
+            sender_profile_image: pendingRegistration.profile_image || null,
             is_read: false
           }
         });
@@ -288,6 +304,8 @@ async function registerUser(userData) {
         title: notifTitle,
         message: notifMessage,
         link: notifLink,
+        senderName: registrantFullName,
+        senderProfileImage: pendingRegistration.profile_image || null,
         count: adminUsers.length
       });
 
@@ -295,6 +313,14 @@ async function registerUser(userData) {
     } catch (notifError) {
       // Log error but don't fail registration
       console.error('❌ Failed to create notification:', notifError);
+    }
+
+    // Notify verified alumni in the exact Program + Batch if registrant has no School ID
+    try {
+      await notifyBatchmatesOfNewRegistration(pendingRegistration);
+      broadcastUpdate('registration.pending', { pendingId: pendingRegistration.id });
+    } catch (vouchNotifErr) {
+      console.error('❌ Failed to notify batchmates for vouching:', vouchNotifErr);
     }
 
     // Return success but NO token (user can't login until approved)
@@ -688,7 +714,8 @@ module.exports = {
         });
       }
       
-      return pending;
+      const enriched = await attachVouchSummariesToPendingRegistrations(pending);
+      return enriched;
     } catch (error) {
       console.error('Error fetching pending registrations:', error);
       throw error;
@@ -771,6 +798,7 @@ module.exports = {
             last_name: lastName,
             email: pending.email,
             contact_number: pending.contact_number,
+            profile_image: pending.profile_image || existingUser?.profile_image || null,
             level: pending.level,
             course: pending.course,
             batch: pending.batch,

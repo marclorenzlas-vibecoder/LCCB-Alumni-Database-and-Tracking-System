@@ -162,6 +162,8 @@ async function attachThumbnailsToNotifications(notifications) {
   const eventIds = new Set();
   const achievementIds = new Set();
   const donationIds = new Set();
+  const senderNamesToLookup = new Set();
+  const pendingAchievementTitles = new Set();
 
   for (const n of notifications) {
     if (n.event_id) eventIds.add(Number(n.event_id));
@@ -174,9 +176,23 @@ async function attachThumbnailsToNotifications(notifications) {
 
     const donationMatch = link.match(/\/(?:donate|donations)\/(\d+)/i);
     if (donationMatch) donationIds.add(Number(donationMatch[1]));
+
+    if (!n.sender_profile_image && n.sender_name) {
+      const cleanedName = String(n.sender_name).trim().toLowerCase();
+      if (cleanedName && cleanedName !== 'an alumni' && cleanedName !== 'alumni') {
+        senderNamesToLookup.add(cleanedName);
+      }
+    }
+
+    if (link.includes('/pending-approval?tab=achievements') && n.message) {
+      const quoted = String(n.message).match(/"([^"]+)"/);
+      if (quoted && quoted[1]) {
+        pendingAchievementTitles.add(quoted[1].trim());
+      }
+    }
   }
 
-  const [events, achievements, donations] = await Promise.all([
+  const [events, achievements, donations, pendingAchievementsByTitle, alumniForAvatars, pendingRegsForAvatars] = await Promise.all([
     eventIds.size > 0
       ? prisma.event.findMany({
           where: { id: { in: Array.from(eventIds) } },
@@ -194,12 +210,62 @@ async function attachThumbnailsToNotifications(notifications) {
           where: { id: { in: Array.from(donationIds) } },
           select: { id: true, image: true }
         }).catch(() => [])
+      : [],
+    pendingAchievementTitles.size > 0
+      ? prisma.achievement.findMany({
+          where: { title: { in: Array.from(pendingAchievementTitles) } },
+          select: { title: true, image: true }
+        }).catch(() => [])
+      : [],
+    senderNamesToLookup.size > 0
+      ? prisma.alumni.findMany({
+          where: {
+            OR: [
+              { profile_image: { not: null } },
+              { user: { profile_image: { not: null } } }
+            ]
+          },
+          select: {
+            first_name: true,
+            last_name: true,
+            profile_image: true,
+            user: { select: { profile_image: true } }
+          }
+        }).catch(() => [])
+      : [],
+    senderNamesToLookup.size > 0
+      ? prisma.pending_registration.findMany({
+          where: { profile_image: { not: null } },
+          select: { first_name: true, last_name: true, username: true, profile_image: true }
+        }).catch(() => [])
       : []
   ]);
 
   const eventMap = new Map((events || []).map((e) => [e.id, e.image]));
   const achievementMap = new Map((achievements || []).map((a) => [a.id, a.image]));
   const donationMap = new Map((donations || []).map((d) => [d.id, d.image]));
+  const pendingAchievementTitleMap = new Map(
+    (pendingAchievementsByTitle || [])
+      .filter((a) => a.image)
+      .map((a) => [String(a.title || '').trim().toLowerCase(), a.image])
+  );
+
+  const avatarByNameMap = new Map();
+  for (const a of alumniForAvatars || []) {
+    const img = a.profile_image || a.user?.profile_image || null;
+    if (!img) continue;
+    const full = `${a.first_name || ''} ${a.last_name || ''}`.trim().toLowerCase();
+    if (full && !avatarByNameMap.has(full)) {
+      avatarByNameMap.set(full, img);
+    }
+  }
+  for (const p of pendingRegsForAvatars || []) {
+    if (!p.profile_image) continue;
+    const full = `${p.first_name || ''} ${p.last_name || ''}`.trim().toLowerCase();
+    const uname = String(p.username || '').trim().toLowerCase();
+    if (full && !avatarByNameMap.has(full)) avatarByNameMap.set(full, p.profile_image);
+    if (uname && !avatarByNameMap.has(uname)) avatarByNameMap.set(uname, p.profile_image);
+  }
 
   return notifications.map((n) => {
     let thumbnailImage = n.event?.image || null;
@@ -230,8 +296,27 @@ async function attachThumbnailsToNotifications(notifications) {
       }
     }
 
+    if (!thumbnailImage && link.includes('/pending-approval?tab=achievements') && n.message) {
+      const quoted = String(n.message).match(/"([^"]+)"/);
+      if (quoted && quoted[1]) {
+        const key = quoted[1].trim().toLowerCase();
+        if (pendingAchievementTitleMap.has(key)) {
+          thumbnailImage = pendingAchievementTitleMap.get(key);
+        }
+      }
+    }
+
+    let resolvedSenderImage = n.sender_profile_image || null;
+    if (!resolvedSenderImage && n.sender_name) {
+      const key = String(n.sender_name).trim().toLowerCase();
+      if (avatarByNameMap.has(key)) {
+        resolvedSenderImage = avatarByNameMap.get(key);
+      }
+    }
+
     return {
       ...n,
+      sender_profile_image: resolvedSenderImage,
       thumbnail_image: thumbnailImage || null
     };
   });

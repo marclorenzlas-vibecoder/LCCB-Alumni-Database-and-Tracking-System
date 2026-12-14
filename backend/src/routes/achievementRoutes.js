@@ -694,7 +694,8 @@ router.post(
           title: 'New Pending Achievement Post',
           message: `${submitterName} submitted "${achievement.title}" for approval.`,
           link: '/pending-approval?tab=achievements',
-          senderName: submitterName
+          senderName: submitterName,
+          senderProfileImage: achievement.image || null
         });
       }
 
@@ -835,7 +836,8 @@ router.put(
           title: 'Updated Achievement Pending Review',
           message: `${submitterName} edited "${stagedEdit.title}" and needs re-approval.`,
           link: '/pending-approval?tab=achievements',
-          senderName: submitterName
+          senderName: submitterName,
+          senderProfileImage: stagedEdit.image || oldAchievement.image || null
         });
 
         return res.json({
@@ -981,7 +983,8 @@ router.put(
             ? `${submitterName} submitted "${achievement.title}" for approval.`
             : `${submitterName} updated "${achievement.title}" and needs re-approval.`,
           link: '/pending-approval?tab=achievements',
-          senderName: submitterName
+          senderName: submitterName,
+          senderProfileImage: achievement.image || null
         });
       }
 

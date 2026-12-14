@@ -3,8 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import UserLayout from './UserLayout';
 import BirthdayGreetingComposer from './BirthdayGreetingComposer';
+import BatchmateVouchModal, { extractVouchPendingId } from './BatchmateVouchModal';
 import { API_BASE_URL, getImageUrl } from '../config/apiBaseUrl';
 import { realtimeClient } from '../services/realtimeClient';
+import { authService } from '../services/authService';
+import { markNotificationsSeenNow } from '../utils/notificationSeen';
 
 const BIRTHDAY_ICON = 'M12 8v13m0-13V6a2 2 0 112 2h-2zm0 0V5.5A2.5 2.5 0 109.5 8H12zm-7 4h14M5 12a2 2 0 110-4h14a2 2 0 110 4M5 12v7a2 2 0 002 2h10a2 2 0 002-2v-7';
 
@@ -101,18 +104,10 @@ const isUrgentNotification = (notification) => (
   )
 );
 
-const getNotificationRank = (notification) => {
-  if (isUrgentNotification(notification)) return 0;
-  if (!notification?.is_read) return 1;
-  return 2;
-};
-
 const sortNotifications = (notifications) => (
-  [...notifications].sort((a, b) => {
-    const rankDiff = getNotificationRank(a) - getNotificationRank(b);
-    if (rankDiff !== 0) return rankDiff;
-    return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
-  })
+  [...notifications].sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+  )
 );
 
 const groupNotifications = (notifications) => {
@@ -120,10 +115,7 @@ const groupNotifications = (notifications) => {
   const sectionMap = new Map();
 
   for (const notification of sortNotifications(notifications)) {
-    const cfg = getConfig(notification);
-    const sectionLabel = isUrgentNotification(notification)
-      ? 'Urgent'
-      : `${getDateGroup(notification.created_at)} · ${cfg.label}`;
+    const sectionLabel = getDateGroup(notification.created_at);
 
     if (!sectionMap.has(sectionLabel)) {
       const section = { label: sectionLabel, items: [] };
@@ -148,6 +140,7 @@ const Notifications = () => {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [pageFilter, setPageFilter] = useState('all');
+  const [vouchPopup, setVouchPopup] = useState({ isOpen: false, pendingId: null });
 
   // Birthday greeting composer state
   const [birthdayComposer, setBirthdayComposer] = useState({
@@ -171,7 +164,9 @@ const Notifications = () => {
       });
       if (!response.ok) throw new Error('Failed to load notifications');
       const data = await response.json();
-      setNotifications(Array.isArray(data) ? data : []);
+      const list = Array.isArray(data) ? data : [];
+      setNotifications(list);
+      markNotificationsSeenNow(authService.getCurrentUser(), list);
     } catch (error) {
       console.error('Error fetching notifications:', error);
       setNotifications([]);
@@ -237,6 +232,13 @@ const Notifications = () => {
             item.id === notification.id ? { ...item, is_read: true } : item
           )
         );
+      }
+
+      // Batchmate verification notification (open accept/ignore popup directly)
+      const vouchPendingId = extractVouchPendingId(notification);
+      if (vouchPendingId) {
+        setVouchPopup({ isOpen: true, pendingId: vouchPendingId });
+        return;
       }
 
       // Birthday notifications open the greeting composer directly
@@ -570,6 +572,11 @@ const Notifications = () => {
           })()}
         </div>
       </div>
+      <BatchmateVouchModal
+        isOpen={vouchPopup.isOpen}
+        pendingId={vouchPopup.pendingId}
+        onClose={() => setVouchPopup({ isOpen: false, pendingId: null })}
+      />
     </UserLayout>
   );
 };

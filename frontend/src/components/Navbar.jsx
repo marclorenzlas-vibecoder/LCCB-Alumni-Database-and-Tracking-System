@@ -8,9 +8,15 @@ import ConfirmModal from "./ConfirmModal";
 import AuthStatusOverlay from "./AuthStatusOverlay";
 import BirthdayGreetingComposer from "./BirthdayGreetingComposer";
 import BirthdayGreetingReceiptModal from "./BirthdayGreetingReceiptModal";
+import BatchmateVouchModal, { extractVouchPendingId } from "./BatchmateVouchModal";
 import { API_BASE_URL, IMAGE_BASE_URL } from "../config/apiBaseUrl";
 import { realtimeClient } from "../services/realtimeClient";
 import { toast } from "react-toastify";
+import {
+  countUnseenNotifications,
+  markNotificationsSeenNow,
+  subscribeToNotificationsSeen,
+} from "../utils/notificationSeen";
 
 const getNotificationImageSrc = (notification) => {
   const imagePath = notification?.sender_profile_image;
@@ -81,12 +87,9 @@ const isUrgentNotification = (notification) => (
 );
 
 const sortNotifications = (notifications) => (
-  [...notifications].sort((a, b) => {
-    const rankA = isUrgentNotification(a) ? 0 : !a?.is_read ? 1 : 2;
-    const rankB = isUrgentNotification(b) ? 0 : !b?.is_read ? 1 : 2;
-    if (rankA !== rankB) return rankA - rankB;
-    return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
-  })
+  [...notifications].sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+  )
 );
 
 const groupNotifications = (notifications) => {
@@ -94,10 +97,7 @@ const groupNotifications = (notifications) => {
   const sectionMap = new Map();
 
   for (const notification of sortNotifications(notifications)) {
-    const effectiveType = getEffectiveNotificationType(notification);
-    const sectionLabel = isUrgentNotification(notification)
-      ? "Urgent"
-      : `${getBellDateGroup(notification.created_at)} · ${BELL_TYPE_LABELS[effectiveType] || BELL_TYPE_LABELS.GENERAL}`;
+    const sectionLabel = getBellDateGroup(notification.created_at);
 
     if (!sectionMap.has(sectionLabel)) {
       const section = { label: sectionLabel, items: [] };
@@ -227,10 +227,19 @@ const Navbar = () => {
       return [];
     }
   });
+  const [seenTick, setSeenTick] = useState(0);
   const unreadCount = Array.isArray(notifications)
     ? notifications.filter((n) => !n.is_read).length
     : 0;
+  const unseenCount = showNotifications
+    ? 0
+    : (seenTick >= 0 ? countUnseenNotifications(notifications, user) : 0);
+
+  useEffect(() => {
+    return subscribeToNotificationsSeen(() => setSeenTick((t) => t + 1));
+  }, []);
   const notificationRef = useRef(null);
+  const [vouchPopup, setVouchPopup] = useState({ isOpen: false, pendingId: null });
   const notificationCloseTimerRef = useRef(null);
   const userMenuCloseTimerRef = useRef(null);
   const bellMenuRef = useRef(null);
@@ -472,6 +481,14 @@ const Navbar = () => {
       try {
         sessionStorage.setItem("cachedNotifications", JSON.stringify(updated));
       } catch {}
+
+      // Batchmate verification notification (open accept/ignore popup directly)
+      const vouchPendingId = extractVouchPendingId(notification);
+      if (vouchPendingId) {
+        setVouchPopup({ isOpen: true, pendingId: vouchPendingId });
+        closeNotifications();
+        return;
+      }
 
       // Greeting receipt (someone sent you a greeting)
       if (isBirthdayGreetingReceipt(notification)) {
@@ -1063,6 +1080,8 @@ const Navbar = () => {
                       if (showNotifications) {
                         closeNotifications();
                       } else {
+                        markNotificationsSeenNow(user, notifications);
+                        setSeenTick((t) => t + 1);
                         setIsNotificationsClosing(false);
                         setShowNotifications(true);
                       }
@@ -1070,7 +1089,7 @@ const Navbar = () => {
                     className="relative p-2.5 text-white hover:bg-white hover:bg-opacity-20 rounded-none transition-all duration-300 transform hover:scale-110"
                   >
                     <svg
-                      className={`w-6 h-6 ${unreadCount > 0 ? "animate-pulse" : ""}`}
+                      className={`w-6 h-6 ${unseenCount > 0 ? "animate-pulse" : ""}`}
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -1082,10 +1101,10 @@ const Navbar = () => {
                         d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
                       />
                     </svg>
-                    {unreadCount > 0 && (
+                    {unseenCount > 0 && (
                       <span className="absolute -top-1 right-0.5 inline-flex items-center justify-center w-6 h-6 rounded-full bg-gradient-to-r from-red-500 to-pink-500 text-xs font-bold leading-none text-white shadow-lg">
-                        <span className={unreadCount > 9 ? "leading-none" : "relative -left-px leading-none"}>
-                          {unreadCount > 9 ? "9+" : unreadCount}
+                        <span className={unseenCount > 9 ? "leading-none" : "relative -left-px leading-none"}>
+                          {unseenCount > 9 ? "9+" : unseenCount}
                         </span>
                       </span>
                     )}
@@ -1517,7 +1536,14 @@ const Navbar = () => {
           <div className="md:hidden flex items-center gap-2">
             {token && (
               <button
-                onClick={() => setShowNotifications(!showNotifications)}
+                onClick={() => {
+                  const nextOpen = !showNotifications;
+                  if (nextOpen) {
+                    markNotificationsSeenNow(user, notifications);
+                    setSeenTick((t) => t + 1);
+                  }
+                  setShowNotifications(nextOpen);
+                }}
                 className="relative p-2 text-white hover:bg-white hover:bg-opacity-20 rounded-none transition-all"
               >
                 <svg
@@ -1533,10 +1559,10 @@ const Navbar = () => {
                     d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
                   />
                 </svg>
-                {unreadCount > 0 && (
+                {unseenCount > 0 && (
                   <span className="absolute -top-1 -right-1 inline-flex items-center justify-center w-5 h-5 rounded-full bg-red-500 text-xs font-bold leading-none text-white">
-                    <span className={unreadCount > 9 ? "leading-none" : "relative -left-px leading-none"}>
-                      {unreadCount}
+                    <span className={unseenCount > 9 ? "leading-none" : "relative -left-px leading-none"}>
+                      {unseenCount > 9 ? "9+" : unseenCount}
                     </span>
                   </span>
                 )}
@@ -1697,6 +1723,11 @@ const Navbar = () => {
           </div>
         </div>
       </div>
+      <BatchmateVouchModal
+        isOpen={vouchPopup.isOpen}
+        pendingId={vouchPopup.pendingId}
+        onClose={() => setVouchPopup({ isOpen: false, pendingId: null })}
+      />
     </nav>
   );
 };

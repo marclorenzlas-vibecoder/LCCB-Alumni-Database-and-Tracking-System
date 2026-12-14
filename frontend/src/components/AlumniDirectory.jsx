@@ -352,6 +352,12 @@ const AlumniDirectory = () => {
   const [selectedGroup, setSelectedGroup] = useState('');
   const [vouchRequests, setVouchRequests] = useState([]);
   const [vouchSubmittingId, setVouchSubmittingId] = useState(null);
+  const vouchSectionRef = useRef(null);
+  const highlightedVouchId = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    const val = params.get('vouch');
+    return val ? Number(val) : null;
+  }, []);
   const [sortOrder] = useState({ field: 'id', direction: 'desc' });
   const [currentPage, setCurrentPage] = useState(1);
   const [showLevelMenu, setShowLevelMenu] = useState(false);
@@ -713,6 +719,23 @@ const AlumniDirectory = () => {
     fetchAlumni();
     fetchVouchRequests();
   }, []);
+
+  useEffect(() => {
+    if (isTeacher) return undefined;
+    const refreshVouches = () => fetchVouchRequests();
+    const unsubVouch = realtimeClient.subscribe('vouch.updated', refreshVouches);
+    const unsubReg = realtimeClient.subscribe('registration.pending', refreshVouches);
+    return () => {
+      try { unsubVouch(); } catch {}
+      try { unsubReg(); } catch {}
+    };
+  }, [isTeacher]);
+
+  useEffect(() => {
+    if (highlightedVouchId && vouchRequests.length > 0 && vouchSectionRef.current) {
+      vouchSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [highlightedVouchId, vouchRequests.length]);
 
   const statusUserIdKey = useMemo(() => {
     const ids = new Set();
@@ -2492,15 +2515,15 @@ const AlumniDirectory = () => {
 
         {/* Batchmate Vouch Requests (for verified alumni when a batchmate registered without Student ID) */}
         {!isTeacher && vouchRequests.length > 0 && (
-          <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-4">
+          <div ref={vouchSectionRef} className="border-b border-amber-200 bg-amber-50/70 px-4 py-4">
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-amber-900">
-                    Batchmate Vouch Requests ({vouchRequests.length})
+                    Batchmate Verification Requests ({vouchRequests.length})
                   </h3>
                   <p className="text-xs text-amber-800/80">
-                    These alumni registered for your batch without a Student ID. 3 verified batchmates must vouch before final admin approval.
+                    These alumni registered for your Program &amp; Batch without a School ID. 3 verified batchmates must confirm them before final admin approval.
                   </p>
                 </div>
               </div>
@@ -2508,17 +2531,29 @@ const AlumniDirectory = () => {
                 {vouchRequests.map((req) => {
                   const fullName = `${req.first_name || ''} ${req.last_name || ''}`.trim() || req.username || req.email;
                   const isBusy = vouchSubmittingId === req.id;
+                  const isHighlighted = highlightedVouchId && Number(req.id) === Number(highlightedVouchId);
+                  const vouchers = Array.isArray(req.vouchers) ? req.vouchers : [];
                   return (
-                    <div key={req.id} className="flex flex-col justify-between gap-3 rounded-xl border border-amber-200 bg-white p-3.5 shadow-2xs">
+                    <div
+                      key={req.id}
+                      className={`flex flex-col justify-between gap-3 rounded-xl border bg-white p-3.5 shadow-2xs transition ${
+                        isHighlighted ? 'border-blue-400 ring-2 ring-blue-200' : 'border-amber-200'
+                      }`}
+                    >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold text-slate-900">{fullName}</p>
                           <p className="text-xs text-slate-500">
                             Batch {req.batch}{req.course ? ` · ${req.course}` : ''}{req.level ? ` · ${getLevelLabel(req.level)}` : ''}
                           </p>
+                          {vouchers.length > 0 && (
+                            <p className="mt-1 text-[11px] text-emerald-700 truncate" title={vouchers.map((v) => v.name).join(', ')}>
+                              Confirmed by: {vouchers.map((v) => v.name).join(', ')}
+                            </p>
+                          )}
                         </div>
                         <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${req.is_batch_verified ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
-                          {req.vouch_count}/{req.required_vouches} vouched
+                          {req.vouch_count}/{req.required_vouches} approved
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
