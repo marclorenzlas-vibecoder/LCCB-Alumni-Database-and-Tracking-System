@@ -759,14 +759,43 @@ router.get('/admin', teacherAuthMiddleware, async (req, res) => {
   }
 });
 
+const UNEMPLOYED_PATTERNS = [
+  'unemployed',
+  'not employed',
+  'job seeking',
+  'seeking employment',
+  'looking for work',
+  'looking for a job',
+  'currently seeking',
+  'jobless'
+];
+
+const EMPTY_VALUE_PATTERNS = new Set(['', 'n/a', 'na', 'none', 'null', '-', '--', 'unspecified']);
+
+const isUnemployedMarker = (text) => {
+  const normalized = String(text || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return UNEMPLOYED_PATTERNS.some((pattern) => normalized.includes(pattern));
+};
+
+const hasMeaningfulWorkText = (text) => {
+  const normalized = String(text || '').trim().toLowerCase();
+  return Boolean(normalized) && !EMPTY_VALUE_PATTERNS.has(normalized) && !isUnemployedMarker(normalized);
+};
+
 // Department / Program Scoped Graduate & Employability Report Endpoint
 router.get('/admin/report', teacherAuthMiddleware, async (req, res) => {
   try {
     const scope = await getRequestStaffScope(req, prisma);
     const isScoped = Boolean(scope && !scope.isSystemWide);
     const filterLevel = req.query.level ? String(req.query.level).trim().toUpperCase() : '';
-    const filterProgram = req.query.program ? normalizeProgramUsageProgram(req.query.program).toLowerCase() : '';
-    const filterBatch = req.query.batch ? String(req.query.batch).trim() : '';
+    const rawFilterProgram = req.query.program ? String(req.query.program).trim() : '';
+    const filterProgram =
+      rawFilterProgram && rawFilterProgram.toLowerCase() !== 'all'
+        ? normalizeProgramUsageProgram(rawFilterProgram).toLowerCase()
+        : '';
+    const rawFilterBatch = req.query.batch ? String(req.query.batch).trim() : '';
+    const filterBatch = rawFilterBatch && rawFilterBatch.toLowerCase() !== 'all' ? rawFilterBatch : '';
 
     const alumniDirectoryWhere = {
       NOT: {
@@ -811,16 +840,21 @@ router.get('/admin/report', teacherAuthMiddleware, async (req, res) => {
           alumni_id: true,
           job_title: true,
           company: true,
+          start_date: true,
+          end_date: true,
+          is_current: true,
           program_alignment: true
         }
       })
     ]);
 
-    const latestCareerMap = new Map();
+    const careersByAlumniId = new Map();
     for (const c of careerRows) {
-      if (c.alumni_id && !latestCareerMap.has(c.alumni_id)) {
-        latestCareerMap.set(c.alumni_id, c);
+      if (!c.alumni_id) continue;
+      if (!careersByAlumniId.has(c.alumni_id)) {
+        careersByAlumniId.set(c.alumni_id, []);
       }
+      careersByAlumniId.get(c.alumni_id).push(c);
     }
 
     const historyByAlumniId = await getEducationHistoryByAlumniIds(
@@ -828,33 +862,82 @@ router.get('/admin/report', teacherAuthMiddleware, async (req, res) => {
       alumniRows.map((r) => r.id)
     );
 
+    const availableProgramsSet = new Set();
+    const availableBatchesSet = new Set();
     const reportRows = [];
+
     for (const row of alumniRows) {
       const history = getEducationHistoryWithFallback(row, historyByAlumniId.get(row.id) || []);
       if (isScoped && !doesAlumniRecordMatchScope(row, history, scope)) {
         continue;
       }
 
-      let effectiveLevel = row.level || '';
-      let effectiveProgram = normalizeProgramUsageProgram(row.course);
-      let effectiveBatch = row.batch ?? row.graduation_year ?? '';
-
-      if (isScoped && !doesLevelAndProgramMatchScope(row.level, row.course, scope)) {
-        const matchedHist = history.find((h) =>
-          doesLevelAndProgramMatchScope(h.level, h.program || h.course, scope)
-        );
-        if (matchedHist) {
-          effectiveLevel = matchedHist.level || effectiveLevel;
-          effectiveProgram = normalizeProgramUsageProgram(matchedHist.program || matchedHist.course || row.course);
-          effectiveBatch = matchedHist.batch ?? matchedHist.graduationYear ?? effectiveBatch;
+      // Collect all in-scope education entries for this alumnus
+      const scopedEntries = [];
+      if (!isScoped || doesLevelAndProgramMatchScope(row.level, row.course, scope)) {
+        const primaryProg = normalizeProgramUsageProgram(row.course);
+        const primaryBatch = row.batch ?? row.graduation_year ?? '';
+        if (primaryProg) availableProgramsSet.add(primaryProg);
+        if (primaryBatch) availableBatchesSet.add(String(primaryBatch));
+        scopedEntries.push({
+          level: row.level || '',
+          program: primaryProg,
+          batch: primaryBatch
+        });
+      }
+      for (const h of history) {
+        if (isScoped && !doesLevelAndProgramMatchScope(h.level, h.program || h.course, scope)) {
+          continue;
         }
+        const hProg = normalizeProgramUsageProgram(h.program || h.course || row.course);
+        const hBatch = h.batch ?? h.graduationYear ?? row.batch ?? '';
+        if (hProg) availableProgramsSet.add(hProg);
+        if (hBatch) availableBatchesSet.add(String(hBatch));
+        scopedEntries.push({
+          level: h.level || row.level || '',
+          program: hProg,
+          batch: hBatch
+        });
       }
 
-      if (filterLevel && String(effectiveLevel).toUpperCase() !== filterLevel) continue;
-      if (filterProgram && effectiveProgram.toLowerCase() !== filterProgram) continue;
-      if (filterBatch && String(effectiveBatch) !== filterBatch) continue;
+      if (scopedEntries.length === 0) continue;
 
-      const latestCareer = latestCareerMap.get(row.id);
+      // Match filters against any in-scope entry (supports multi-program education history!)
+      const matchedEntry = scopedEntries.find((entry) => {
+        if (filterLevel && String(entry.level || '').toUpperCase() !== filterLevel) return false;
+        if (filterProgram && String(entry.program || '').toLowerCase() !== filterProgram) return false;
+        if (filterBatch && String(entry.batch || '') !== filterBatch) return false;
+        return true;
+      });
+
+      if (!matchedEntry) continue;
+
+      const effectiveLevel = matchedEntry.level || row.level || '';
+      const effectiveProgram = matchedEntry.program || normalizeProgramUsageProgram(row.course);
+      const effectiveBatch = matchedEntry.batch ?? row.batch ?? row.graduation_year ?? '';
+
+      const alumniCareers = careersByAlumniId.get(row.id) || [];
+      const currentCareer =
+        alumniCareers.find((c) => c.is_current && (hasMeaningfulWorkText(c.job_title) || hasMeaningfulWorkText(c.company))) ||
+        alumniCareers.find((c) => !c.end_date && (hasMeaningfulWorkText(c.job_title) || hasMeaningfulWorkText(c.company))) ||
+        null;
+      const latestCareer = currentCareer || alumniCareers[0] || null;
+
+      const rawPosition = currentCareer?.job_title || row.current_position || latestCareer?.job_title || '';
+      const rawCompany = currentCareer?.company || row.company || latestCareer?.company || '';
+
+      let employmentStatus = 'Not Tracked';
+      if (isUnemployedMarker(row.current_position) || isUnemployedMarker(row.company)) {
+        employmentStatus = 'Unemployed';
+      } else if (currentCareer || hasMeaningfulWorkText(row.current_position) || hasMeaningfulWorkText(row.company)) {
+        employmentStatus = 'Employed';
+      } else if (alumniCareers.length > 0) {
+        // Has past career history entries, none currently active
+        employmentStatus = 'Unemployed';
+      } else {
+        employmentStatus = 'Not Tracked';
+      }
+
       const alignmentRaw = String(latestCareer?.program_alignment || '').toUpperCase();
       const careerAlignment =
         alignmentRaw === 'ALIGNED'
@@ -873,17 +956,228 @@ router.get('/admin/report', teacherAuthMiddleware, async (req, res) => {
         program: effectiveProgram,
         batch: effectiveBatch,
         graduationYear: row.graduation_year ?? effectiveBatch ?? '',
-        currentPosition: latestCareer?.job_title || row.current_position || '',
-        company: latestCareer?.company || row.company || '',
+        employmentStatus,
+        currentPosition: employmentStatus === 'Employed' ? rawPosition : '',
+        company: employmentStatus === 'Employed' ? rawCompany : '',
+        startDate: latestCareer?.start_date ? new Date(latestCareer.start_date).toISOString().split('T')[0] : '',
         location: row.location || '',
         accountStatus: row.user?.approval_status || 'UNREGISTERED',
-        careerAlignment
+        careerAlignment,
+        careerHistoryCount: alumniCareers.length
       });
     }
+
+    // 1. Summary KPIs
+    let employed = 0;
+    let unemployed = 0;
+    let notTracked = 0;
+    let alignedCount = 0;
+    let notAlignedCount = 0;
+    let needsReviewCount = 0;
+
+    // Higher-education-only filter for CHED Tracer & Course Alignment when Alumni Office views All Programs
+    const HIGHER_ED_LEVELS = new Set(['COLLEGE', 'ETEEAP', 'GRAD_SCHOOL']);
+    const restrictTracerToHigherEd = !isScoped && !filterProgram && !filterLevel;
+    let tracerTotalAlumni = 0;
+    let tracerEmployed = 0;
+    let tracerUnemployed = 0;
+    let tracerNotTracked = 0;
+    let tracerAligned = 0;
+    let tracerNotAligned = 0;
+    let tracerNotSpecified = 0;
+
+    // 2. Aggregators for Course Alignment, Company & Industry, and Graduate Tracer reports
+    const programAlignMap = new Map();
+    const companyMap = new Map();
+    const tracerMap = new Map();
+
+    for (const r of reportRows) {
+      if (r.employmentStatus === 'Employed') employed += 1;
+      else if (r.employmentStatus === 'Unemployed') unemployed += 1;
+      else notTracked += 1;
+
+      if (r.careerAlignment === 'Related to Program') alignedCount += 1;
+      else if (r.careerAlignment === 'Not Related') notAlignedCount += 1;
+      else needsReviewCount += 1;
+
+      const progKey = r.program || 'Unspecified';
+      const isHigherEdRow = HIGHER_ED_LEVELS.has(String(r.level || '').toUpperCase());
+      const includeInChedTracer = !restrictTracerToHigherEd || isHigherEdRow;
+
+      if (includeInChedTracer) {
+        tracerTotalAlumni += 1;
+        if (r.employmentStatus === 'Employed') tracerEmployed += 1;
+        else if (r.employmentStatus === 'Unemployed') tracerUnemployed += 1;
+        else tracerNotTracked += 1;
+
+        if (r.careerAlignment === 'Related to Program') tracerAligned += 1;
+        else if (r.careerAlignment === 'Not Related') tracerNotAligned += 1;
+        else tracerNotSpecified += 1;
+
+        // Course Alignment per program
+        if (!programAlignMap.has(progKey)) {
+          programAlignMap.set(progKey, {
+            program: progKey,
+            total: 0,
+            employed: 0,
+            aligned: 0,
+            notAligned: 0,
+            notSpecified: 0
+          });
+        }
+        const pEntry = programAlignMap.get(progKey);
+        pEntry.total += 1;
+        if (r.employmentStatus === 'Employed') pEntry.employed += 1;
+        if (r.careerAlignment === 'Related to Program') pEntry.aligned += 1;
+        else if (r.careerAlignment === 'Not Related') pEntry.notAligned += 1;
+        else pEntry.notSpecified += 1;
+
+        // Graduate Tracer per Batch + Program
+        const batchStr = r.batch ? String(r.batch) : 'Unspecified';
+        const tracerKey = `${batchStr}__${progKey}`;
+        if (!tracerMap.has(tracerKey)) {
+          tracerMap.set(tracerKey, {
+            batch: batchStr,
+            program: progKey,
+            total: 0,
+            employed: 0,
+            unemployed: 0,
+            notTracked: 0,
+            aligned: 0,
+            notAligned: 0,
+            notSpecified: 0
+          });
+        }
+        const tEntry = tracerMap.get(tracerKey);
+        tEntry.total += 1;
+        if (r.employmentStatus === 'Employed') tEntry.employed += 1;
+        else if (r.employmentStatus === 'Unemployed') tEntry.unemployed += 1;
+        else tEntry.notTracked += 1;
+        if (r.careerAlignment === 'Related to Program') tEntry.aligned += 1;
+        else if (r.careerAlignment === 'Not Related') tEntry.notAligned += 1;
+        else tEntry.notSpecified += 1;
+      }
+
+      // Company & Industry Report
+      if (r.employmentStatus === 'Employed' && hasMeaningfulWorkText(r.company)) {
+        const compLabel = String(r.company).trim();
+        const compKey = compLabel.toLowerCase();
+        if (!companyMap.has(compKey)) {
+          companyMap.set(compKey, {
+            company: compLabel,
+            alumniCount: 0,
+            programs: new Set(),
+            positions: new Set()
+          });
+        }
+        const cEntry = companyMap.get(compKey);
+        cEntry.alumniCount += 1;
+        if (r.program) cEntry.programs.add(r.program);
+        if (hasMeaningfulWorkText(r.currentPosition)) cEntry.positions.add(String(r.currentPosition).trim());
+      }
+    }
+
+    const totalAlumni = reportRows.length;
+    const employmentRate = totalAlumni > 0 ? Math.round((employed / totalAlumni) * 100) : 0;
+    const unemployedRate = totalAlumni > 0 ? Math.round((unemployed / totalAlumni) * 100) : 0;
+    const notTrackedRate = totalAlumni > 0 ? Math.round((notTracked / totalAlumni) * 100) : 0;
+    const classifiedAlignment = alignedCount + notAlignedCount;
+    const alignmentRate = classifiedAlignment > 0 ? Math.round((alignedCount / classifiedAlignment) * 100) : null;
+    const notAlignedRate = classifiedAlignment > 0 ? Math.round((notAlignedCount / classifiedAlignment) * 100) : null;
+
+    const tracerClassified = tracerAligned + tracerNotAligned;
+    const tracerTotals = {
+      higherEdOnly: restrictTracerToHigherEd,
+      totalAlumni: tracerTotalAlumni,
+      employed: tracerEmployed,
+      unemployed: tracerUnemployed,
+      notTracked: tracerNotTracked,
+      employmentRate: tracerTotalAlumni > 0 ? Math.round((tracerEmployed / tracerTotalAlumni) * 100) : 0,
+      alignedCount: tracerAligned,
+      notAlignedCount: tracerNotAligned,
+      notSpecifiedCount: tracerNotSpecified,
+      alignedPercent: tracerClassified > 0 ? Math.round((tracerAligned / tracerClassified) * 100) : null,
+      notAlignedPercent: tracerClassified > 0 ? Math.round((tracerNotAligned / tracerClassified) * 100) : null
+    };
+
+    const courseAlignmentSummary = Array.from(programAlignMap.values())
+      .map((entry) => {
+        const denom = entry.aligned + entry.notAligned;
+        const alignedPercent = denom > 0 ? Math.round((entry.aligned / denom) * 100) : null;
+        const notAlignedPercent = denom > 0 ? Math.round((entry.notAligned / denom) * 100) : null;
+        return {
+          ...entry,
+          employmentRate: entry.total > 0 ? Math.round((entry.employed / entry.total) * 100) : 0,
+          alignmentRate: alignedPercent,
+          alignedPercent,
+          notAlignedPercent
+        };
+      })
+      .sort((a, b) => b.total - a.total || a.program.localeCompare(b.program));
+
+    const companySummary = Array.from(companyMap.values())
+      .map((entry) => ({
+        company: entry.company,
+        alumniCount: entry.alumniCount,
+        programs: Array.from(entry.programs).sort(),
+        samplePositions: Array.from(entry.positions).slice(0, 3),
+        sharePercent: employed > 0 ? Math.round((entry.alumniCount / employed) * 1000) / 10 : 0
+      }))
+      .sort((a, b) => b.alumniCount - a.alumniCount || a.company.localeCompare(b.company));
+
+    const tracerSummary = Array.from(tracerMap.values())
+      .map((entry) => {
+        const denom = entry.aligned + entry.notAligned;
+        const alignedPercent = denom > 0 ? Math.round((entry.aligned / denom) * 100) : null;
+        const notAlignedPercent = denom > 0 ? Math.round((entry.notAligned / denom) * 100) : null;
+        return {
+          ...entry,
+          employmentRate: entry.total > 0 ? Math.round((entry.employed / entry.total) * 100) : 0,
+          alignmentRate: alignedPercent,
+          alignedPercent,
+          notAlignedPercent
+        };
+      })
+      .sort((a, b) => {
+        const bNumA = Number(a.batch) || 0;
+        const bNumB = Number(b.batch) || 0;
+        if (bNumA !== bNumB) return bNumB - bNumA;
+        return a.program.localeCompare(b.program);
+      });
+
+    const availablePrograms = Array.from(availableProgramsSet).sort((a, b) => a.localeCompare(b));
+    const availableBatches = Array.from(availableBatchesSet).sort((a, b) => Number(b) - Number(a));
 
     res.json({
       generatedAt: new Date().toISOString(),
       staffScope: scope,
+      filters: {
+        level: filterLevel || null,
+        program: rawFilterProgram && rawFilterProgram.toLowerCase() !== 'all' ? rawFilterProgram : null,
+        batch: filterBatch || null
+      },
+      availablePrograms,
+      availableBatches,
+      summary: {
+        totalAlumni,
+        employed,
+        unemployed,
+        notTracked,
+        employmentRate,
+        unemployedRate,
+        notTrackedRate,
+        alignedCount,
+        notAlignedCount,
+        needsReviewCount,
+        classifiedAlignmentCount: classifiedAlignment,
+        alignmentRate,
+        alignedPercent: alignmentRate,
+        notAlignedPercent: notAlignedRate
+      },
+      tracerTotals,
+      courseAlignmentSummary,
+      companySummary,
+      tracerSummary,
       totalRecords: reportRows.length,
       rows: reportRows
     });

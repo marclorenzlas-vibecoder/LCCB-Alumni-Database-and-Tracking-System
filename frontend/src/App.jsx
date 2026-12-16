@@ -30,6 +30,7 @@ import TeacherLogin from './components/TeacherLogin';
 import TeacherRegister from './components/TeacherRegister';
 import TeacherManagement from './components/TeacherManagement';
 import ManageUsers from './components/ManageUsers';
+import Reports from './components/Reports';
 import ActivityLogs from './components/ActivityLogs';
 import ProtectedRoute from './components/ProtectedRoute';
 import { realtimeClient } from './services/realtimeClient';
@@ -166,6 +167,11 @@ function AppContent() {
           <Route path="/manage-users" element={
             <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']} redirectTo="/home">
               <ManageUsers />
+            </ProtectedRoute>
+          } />
+          <Route path="/reports" element={
+            <ProtectedRoute allowedRoles={['TEACHER', 'ADMIN']} redirectTo="/home">
+              <Reports />
             </ProtectedRoute>
           } />
           <Route path="/activity-logs" element={

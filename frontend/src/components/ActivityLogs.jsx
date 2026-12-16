@@ -31,8 +31,7 @@ const ActivityLogs = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [actionFilter, setActionFilter] = useState('ALL');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [selectedDate, setSelectedDate] = useState('');
   const [showActionMenu, setShowActionMenu] = useState(false);
   const actionMenuRef = useRef(null);
 
@@ -90,23 +89,22 @@ const ActivityLogs = () => {
   }, []);
 
   const filteredActivityLogs = useMemo(() => {
-    const startTime = startDate ? new Date(`${startDate}T00:00:00`).getTime() : null;
-    const endTime = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : null;
+    const startTime = selectedDate ? new Date(`${selectedDate}T00:00:00`).getTime() : null;
+    const endTime = selectedDate ? new Date(`${selectedDate}T23:59:59.999`).getTime() : null;
 
     return activityLogs.filter((log) => {
       const action = String(log.action || '').toUpperCase();
       if (actionFilter !== 'ALL' && action !== actionFilter) return false;
 
-      if (startTime || endTime) {
+      if (startTime !== null && endTime !== null) {
         const createdTime = new Date(log.createdAt).getTime();
         if (Number.isNaN(createdTime)) return false;
-        if (startTime && createdTime < startTime) return false;
-        if (endTime && createdTime > endTime) return false;
+        if (createdTime < startTime || createdTime > endTime) return false;
       }
 
       return true;
     });
-  }, [activityLogs, actionFilter, startDate, endDate]);
+  }, [activityLogs, actionFilter, selectedDate]);
 
   const formatActivityTime = (value) => {
     if (!value) return 'Just now';
@@ -278,8 +276,8 @@ const ActivityLogs = () => {
                     />
                   </div>
                 </div>
-                <label className="flex min-w-[210px] flex-1 items-center gap-2 sm:flex-none">
-                  <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">From</span>
+                <label className="flex min-w-[220px] flex-1 items-center gap-2 sm:flex-none">
+                  <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">Date</span>
                   <span className="relative block min-w-0 flex-1">
                     <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-blue-600">
                       <svg className="h-[18px] w-[18px]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -288,30 +286,21 @@ const ActivityLogs = () => {
                     </span>
                     <input
                       type="date"
-                      value={startDate}
-                      max={endDate || undefined}
-                      onChange={(event) => setStartDate(event.target.value)}
+                      value={selectedDate}
+                      onChange={(event) => setSelectedDate(event.target.value)}
                       className="h-[46px] w-full rounded-lg border border-gray-300 bg-white pl-11 pr-3 text-sm font-medium text-slate-700 shadow-sm outline-none transition hover:border-gray-400 focus:border-blue-500 focus:ring-0"
                     />
                   </span>
                 </label>
-                <label className="flex min-w-[210px] flex-1 items-center gap-2 sm:flex-none">
-                  <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">To</span>
-                  <span className="relative block min-w-0 flex-1">
-                    <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-blue-600">
-                      <svg className="h-[18px] w-[18px]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M8 7V3m8 4V3M5 11h14M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                      </svg>
-                    </span>
-                    <input
-                      type="date"
-                      value={endDate}
-                      min={startDate || undefined}
-                      onChange={(event) => setEndDate(event.target.value)}
-                      className="h-[46px] w-full rounded-lg border border-gray-300 bg-white pl-11 pr-3 text-sm font-medium text-slate-700 shadow-sm outline-none transition hover:border-gray-400 focus:border-blue-500 focus:ring-0"
-                    />
-                  </span>
-                </label>
+                {selectedDate && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDate('')}
+                    className="inline-flex h-[46px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
           </div>
